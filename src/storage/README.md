@@ -159,9 +159,20 @@ storage:
 
 ## Schema (SqliteEngine, MysqlEngine, PgEngine)
 
-One table per resource kind (`chats`, `chat_states`, `settings`, `presets`, `preset_states`, `worlds`, `named_docs`, `groups`, `stats`). Each row carries a `doc TEXT` column holding the JSON payload — that is the source of truth, and the Repo API reads / writes that field whole. Lookups by name are indexed but never authoritative.
+Each resource kind has its own table. MySQL and PostgreSQL store each chat as one JSON document in `chats.doc`. SQLite schema v2 keeps this format for existing chats and stores new chats as a header in `chats.doc` and one JSON document per message in `chat_messages`. SQLite orders the messages by position within the chat. The Repo still exposes the complete `{ header, body }` document, while appends and edits to individual messages can write individual rows.
 
 `chats` has a `STORED GENERATED COLUMN` (`integrity`) extracted from the doc's `chat_metadata.integrity` so OCC checks can run inside SQL without parsing JSON in JavaScript. This requires SQLite ≥ 3.31. better-sqlite3's bundled SQLite is well past that, so the requirement only bites if you point better-sqlite3 at a system SQLite via custom build.
+
+### Convert existing SQLite chats
+
+The schema upgrade leaves existing chats in their original format. The admin Storage Backend page can detect and convert them while Luker runs. Writes pause during conversion and each affected account's SQLite backup is saved under `_storage-migrations/sqlite-chats-*/`. Use the CLI to make a separate, verified database:
+
+```sh
+npm run storage:convert-sqlite-chats -- --source /path/to/luker-storage.sqlite --dry-run
+npm run storage:convert-sqlite-chats -- --source /path/to/luker-storage.sqlite --output /path/to/converted.sqlite
+```
+
+The converter reads a SQLite snapshot including committed WAL data and leaves the original database in place. Allow disk space for the snapshot, its temporary journal, and the converted messages. For a production switch, stop Luker and other writers before taking the final snapshot. Keep the original database and any WAL or SHM files together in your backup, then place the converted file at the original database path and restart Luker on a version that supports schema v2.
 
 ## What's the same across engines
 
@@ -177,7 +188,7 @@ One table per resource kind (`chats`, `chat_states`, `settings`, `presets`, `pre
 - **`preset_states` permissive orphan sidecars** — there is NO FK on `preset_states` in the SQLite schema. This matches FS behavior, where orphan preset sidecars are tolerated (presets are renamed / deleted via separate code paths that don't always run sidecar cleanup atomically). Adding the FK would diverge from FS.
 - **`chat_size` in groups** — `GroupRepo.listWithChatStats` reports an approximate byte size for each member chat.
   - FS uses `fs.statSync(<chat>.jsonl).size` — exact JSONL file size on disk.
-  - SQLite uses `length(doc)` of the JSON-serialized doc — UTF-8 byte length of the canonical JSON string.
+  - SQLite uses the document length plus the stored message bytes for chats in the row format.
   - Numbers differ (the JSON encoding adds field-name overhead vs. JSONL's flatter shape, and FS counts trailing newlines). Both are intended as "rough size indicator" for the UI, not authoritative metrics.
 - **`updatedAt` resolution** —
   - FS reads `fs.statSync(...).mtimeMs` (real OS flush timestamp; reflects when the file system wrote the bytes).

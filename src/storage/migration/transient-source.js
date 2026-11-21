@@ -194,8 +194,8 @@ async function buildSqliteTransient({ scratchRoot, scratchHandle, zipPath }) {
  * UPDATE every user-data table's `handle` column to `scratchHandle`. Done
  * synchronously via better-sqlite3 because the engine isn't open yet (this
  * runs immediately after writing the dump bytes and before the engine
- * lazily opens the file). All 9 tables listed in src/storage/engines/migrations/sqlite/0001-initial.sql
- * carry a `handle` column; we update them all in one transaction so a crash
+ * lazily opens the file). Include message rows when the dump has the v2 table.
+ * Update all of the user tables in one transaction so a crash
  * mid-update leaves a recoverable state (re-running the cross-mode restore
  * with a fresh scratch dir is idempotent).
  */
@@ -206,6 +206,9 @@ function rewriteSqliteHandleInPlace(sqlitePath, scratchHandle) {
     ];
     const db = new Database(sqlitePath);
     try {
+        if (db.prepare('SELECT 1 FROM sqlite_master WHERE type=? AND name=?').get('table', 'chat_messages')) {
+            TABLES_WITH_HANDLE.push('chat_messages');
+        }
         db.pragma('journal_mode = WAL');
         db.pragma('foreign_keys = OFF');
         const tx = db.transaction(() => {

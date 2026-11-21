@@ -10,6 +10,7 @@ import path from 'node:path';
 // resolution so we can build mocks that close over per-test state.
 
 const mockState = {
+    engine: null,
     handles: [],
     migrateUserBehavior: null,  // (handle) => Promise; throws to simulate failure
     initStorageCalled: false,
@@ -18,7 +19,7 @@ const mockState = {
 };
 
 jest.unstable_mockModule('../../src/storage/index.js', () => ({
-    getStorageEngine: () => ({ kind: 'fs', close: async () => {} }),
+    getStorageEngine: () => mockState.engine ?? ({ kind: 'fs', close: async () => {} }),
     initStorage: async () => { mockState.initStorageCalled = true; },
     isReadOnly: () => false,
     setReadOnly: () => {},
@@ -115,6 +116,7 @@ function makeApp() {
 // from one another. Each describe's own beforeEach only sets per-scenario
 // handles (and any explicit overrides).
 const DEFAULT_MOCK_STATE = {
+    engine: null,
     handles: [],
     migrateUserBehavior: null,
     initStorageCalled: false,
@@ -147,6 +149,46 @@ afterEach(() => {
         fs.rmSync(_activeDataRoot, { recursive: true, force: true });
         _activeDataRoot = null;
     }
+});
+
+test('reports legacy SQLite chats and lets an admin start one conversion at a time', async () => {
+    const app = makeApp();
+    const route = '/storage/sqlite/convert-chats';
+    mockState.handles = ['legacy', 'current'];
+    let pendingChats = 2;
+    let resume;
+    const paused = new Promise(resolve => { resume = resolve; });
+    const convert = jest.fn(async (_handle, _backupPath, progress) => {
+        progress({ stage: 'converting', chats: 1 });
+        await paused;
+        pendingChats = 0;
+        return { chats: 2 };
+    });
+    mockState.engine = {
+        kind: 'sqlite',
+        countLegacyChats: handle => handle === 'legacy' ? pendingChats : 0,
+        convertLegacyChats: convert,
+    };
+    const status = async () => (await request(app).post('/storage/status').send({})).body.sqliteChatUpgrade;
+    try {
+        expect(await status()).toMatchObject({ pendingChats: 2, pendingUsers: 1, running: false });
+        mockState.requireAdminPass = false;
+        await request(app).post(route).send({ confirm: true }).expect(403);
+        mockState.requireAdminPass = true;
+        await request(app).post(route).send({}).expect(400);
+        await request(app).post(route).send({ confirm: true }).expect(202);
+        expect(await status()).toMatchObject({ running: true });
+        await request(app).post(route).send({ confirm: true }).expect(409);
+        await request(app).post('/storage/migrate/reset').send({ confirm: true }).expect(409);
+    } finally {
+        resume();
+        for (let i = 0; i < 30 && (await status())?.running; i++) {
+            await new Promise(resolve => setTimeout(resolve, 20));
+        }
+    }
+    expect(await status()).toMatchObject({ pendingChats: 0, stage: 'done', convertedChats: 2, running: false });
+    expect(convert).toHaveBeenCalledTimes(1);
+    expect(convert.mock.calls[0][0]).toBe('legacy');
 });
 
 describe('POST /storage/migrate — fresh run', () => {
@@ -199,7 +241,7 @@ describe('POST /storage/migrate — partial failure', () => {
 
         // state survives
         const statusRes = await request(app).post('/storage/status').send({});
-        expect(statusRes.body.migrationInProgress).toBe(true);
+        expect(statusRes.body.migrationInProgress).toBe(false);
         expect(statusRes.body.state.perUser.b.status).toBe('failed');
     });
 });
@@ -243,7 +285,7 @@ describe('POST /storage/migrate — fingerprint mismatch', () => {
         mockState.handles = ['a'];
     });
 
-    test('different target while migration in progress -> 409', async () => {
+    test('different target conflicts with a retained migration state -> 409', async () => {
         const app = makeApp();
         // First call: a fails, state preserved
         mockState.migrateUserBehavior = async () => { throw new Error('boom'); };
@@ -284,7 +326,8 @@ describe('POST /storage/migrate/reset', () => {
             .send({ targetMode: 'postgres', postgres: { url: 'postgresql://u:p@h/d' } });
 
         let statusRes = await request(app).post('/storage/status').send({});
-        expect(statusRes.body.migrationInProgress).toBe(true);
+        expect(statusRes.body.migrationInProgress).toBe(false);
+        expect(statusRes.body.state).not.toBeNull();
 
         const resetRes = await request(app)
             .post('/storage/migrate/reset')
@@ -369,6 +412,47 @@ describe('POST /storage/migrate — lock contention', () => {
             .send({ targetMode: 'postgres', postgres: { url: 'postgresql://u:p@h/d' } });
         expect(res.status).toBe(500);
         expect(fs.existsSync(path.join(dataRoot, '_migration.lock'))).toBe(false);
+    });
+});
+
+describe('POST /storage/status — migration lifecycle', () => {
+    beforeEach(() => {
+        mockState.handles = ['a'];
+    });
+
+    test('reports active execution separately from a retained failed attempt', async () => {
+        let signalStarted;
+        let failMigration;
+        const started = new Promise(resolve => { signalStarted = resolve; });
+        mockState.migrateUserBehavior = () => new Promise((_, reject) => {
+            failMigration = reject;
+            signalStarted();
+        });
+
+        const app = makeApp();
+        const migrationPromise = request(app)
+            .post('/storage/migrate')
+            .send({ targetMode: 'postgres', postgres: { url: 'postgresql://u:p@h/d' } })
+            .then(response => response);
+        await started;
+
+        let statusRes = await request(app).post('/storage/status').send({});
+        expect(statusRes.body.migrationInProgress).toBe(true);
+        expect(statusRes.body.state.perUser.a.status).toBe('in_flight');
+
+        const resetRes = await request(app)
+            .post('/storage/migrate/reset')
+            .send({ confirm: true });
+        expect(resetRes.status).toBe(409);
+        expect(resetRes.body.error).toBe('migration_running');
+
+        failMigration(new Error('connection lost'));
+        const migrationRes = await migrationPromise;
+        expect(migrationRes.status).toBe(500);
+
+        statusRes = await request(app).post('/storage/status').send({});
+        expect(statusRes.body.migrationInProgress).toBe(false);
+        expect(statusRes.body.state.perUser.a.status).toBe('failed');
     });
 });
 

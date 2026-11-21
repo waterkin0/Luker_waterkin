@@ -28,6 +28,7 @@ import { applyPatch as applyJsonPatch } from '../../public/scripts/util/fast-jso
 import { getChatRepo, getGroupRepo, getStorageEngine } from '../storage/index.js';
 import { ConflictError, InvalidArgumentError, NotFoundError, StorageReadOnlyError } from '../storage/errors.js';
 import { assertSafeRepoName, stripJsonlExt } from '../storage/name-validation.js';
+import { planMessagePatch, replaceChangedMessages } from '../storage/repositories/chat-message-patch.js';
 import { sendJsonResource, sendResourceReadError } from '../http-resource-cache.js';
 
 const isBackupEnabled = !!getConfigValue('backups.chat.enabled', true, 'boolean');
@@ -75,11 +76,11 @@ export function getBackupKey(name) {
  * Saves a chat to the backups directory.
  * @param {string} directory The user's backup directory.
  * @param {string} name The name of the chat.
- * @param {string} data The serialized chat to save.
+ * @param {string|((file: string) => Promise<boolean>)} data The serialized chat or a deferred snapshot writer.
  * @param {string} backupPrefix The file prefix. Typically CHAT_BACKUPS_PREFIX.
  * @returns
  */
-function backupChat(directory, name, data, backupPrefix = CHAT_BACKUPS_PREFIX) {
+async function backupChat(directory, name, data, backupPrefix = CHAT_BACKUPS_PREFIX) {
     try {
         if (!isBackupEnabled) { return; }
         if (!fs.existsSync(directory)) {
@@ -89,7 +90,11 @@ function backupChat(directory, name, data, backupPrefix = CHAT_BACKUPS_PREFIX) {
 
         const backupFile = path.join(directory, `${backupPrefix}${name}_${generateTimestamp()}.jsonl`);
 
-        tryWriteFileSync(backupFile, data);
+        if (typeof data === 'function') {
+            if (!await data(backupFile)) return;
+        } else {
+            tryWriteFileSync(backupFile, data);
+        }
         removeOldBackups(directory, `${backupPrefix}${name}_`);
         if (isNaN(maxTotalChatBackups) || maxTotalChatBackups < 0) {
             return;
@@ -119,6 +124,31 @@ function getBackupFunction(handle, name) {
         backupFunctions.set(key, _.throttle(backupChat, throttleInterval, { leading: true, trailing: true }));
     }
     return backupFunctions.get(key) || (() => { });
+}
+
+function backupRowChat(repo, handle, charDir, name, directory, options = {}) {
+    const backupName = options.isGroup ? name : charDir;
+    return getBackupFunction(handle, backupName)(directory, backupName, file =>
+        repo.editRowChat(handle, charDir, name, null, chat => {
+            fs.mkdirSync(path.dirname(file), { recursive: true });
+            const temp = `${file}.${randomUUID()}.tmp`;
+            const fd = fs.openSync(temp, 'wx');
+            try {
+                try {
+                    fs.writeFileSync(fd, JSON.stringify({
+                        ...chat.header,
+                        chat_metadata: applyIntegrityToMetadata(chat.header.chat_metadata, chat.integrity),
+                    }));
+                    for (const { doc } of chat.messageDocuments()) fs.writeFileSync(fd, `\n${doc}`);
+                } finally {
+                    fs.closeSync(fd);
+                }
+                fs.renameSync(temp, file);
+                return true;
+            } finally {
+                fs.rmSync(temp, { force: true });
+            }
+        }, options));
 }
 
 /**
@@ -1664,6 +1694,79 @@ function buildIdempotentMessagePatchOperations(currentMessages, operations) {
     return rewritten;
 }
 
+async function appendToRowChat(repo, handle, charDir, name, messages, expected, filePath, incomingId, chatMetadata, options) {
+    const result = await repo.editRowChat?.(handle, charDir, name, expected, (chat, write, created) => {
+        if (created) return { appended: messages.length, created, integrity: write(chat.header, { append: messages }) };
+        const last = chat.messageCount ? chat.readMessage(chat.messageCount - 1) : null;
+        const previous = isChatMessageLike(last) ? stripLukerGenerationIdFromMessage(last) : null;
+        const lastId = filePath ? readLastChatGenerationId(filePath) : '';
+        let skipped = 0;
+        let matchedId = false;
+        for (const message of messages) {
+            if (!(previous && isChatMessageLike(message) && _.isEqual(previous, message))) {
+                if (!incomingId || incomingId !== lastId) break;
+                matchedId = true;
+            }
+            skipped++;
+        }
+        const accepted = messages.slice(skipped);
+        return {
+            appended: accepted.length,
+            created: false,
+            skipped,
+            matched_existing_generation_id: matchedId,
+            integrity: accepted.length ? write(chat.header, { append: accepted }) : chat.integrity,
+        };
+    }, options, () => createChatHeader(chatMetadata));
+    if (result?.appended && incomingId && filePath) writeLastChatGenerationId(filePath, incomingId);
+    return result;
+}
+
+function patchRowChat(repo, handle, charDir, name, expected, operations, chatMetadata, options = {}) {
+    return repo.editRowChat?.(handle, charDir, name, expected, (chat, write) => {
+        const group = !!options.isGroup;
+        if (!operations.length) return { applied: 0, total_messages: 0, integrity: chat.integrity };
+        const messagePatch = !group || operations.every(op => typeof op?.path === 'string'
+            && (op.path === '' || /^\/(?:0|[1-9]\d*|-)(?:\/|$)/.test(op.path)));
+        const messageOps = messagePatch ? operations
+            : operations.every(op => typeof op?.path === 'string' && op.path.startsWith('/body/'))
+                ? operations.map(op => ({ ...op, path: op.path.slice(5) }))
+                : null;
+        let header = { ...chat.header };
+        header.chat_metadata = {
+            ...(_.isObjectLike(header.chat_metadata) ? header.chat_metadata : {}),
+            ...chatMetadata,
+        };
+        const apply = (body, ops) => applyJsonPatch(body, ops, true, false).newDocument;
+        let changes = messageOps && planMessagePatch(chat, messageOps, apply);
+        let applied = operations.length;
+        let count = chat.messageCount;
+        if (!changes) {
+            const body = chat.readBody();
+            let patched;
+            if (messagePatch) {
+                const rewritten = buildIdempotentMessagePatchOperations(body, operations);
+                patched = apply(body, rewritten);
+                if (!group) applied = rewritten.length;
+            } else {
+                const doc = applyJsonPatch({ header, body }, operations, true, false).newDocument;
+                header = doc.header;
+                patched = doc.body;
+            }
+            changes = replaceChangedMessages(body, patched);
+            count = patched.length;
+        }
+        return { applied, total_messages: count, integrity: write(header, changes) };
+    }, options);
+}
+
+function editRowChatMetadata(repo, handle, charDir, name, expected, edit, options) {
+    return repo.editRowChat?.(handle, charDir, name, expected, (chat, write) => {
+        const header = { ...chat.header, chat_metadata: edit(chat.header.chat_metadata ?? {}) };
+        return { total_messages: chat.messageCount, integrity: write(header), created: false };
+    }, options);
+}
+
 /**
  * Appends messages to an existing chat file, or creates a new chat file with header.
  * This path intentionally skips backup snapshots to keep append operations fast.
@@ -1695,9 +1798,13 @@ export async function appendMessagesToChatFile({ filePath, messages, chatMetadat
     // routing tuple, so it flows through the Repo branch.
     if (typeof handle === 'string' && typeof name === 'string') {
         const repo = getChatRepo();
-        const existing = await repo.get(handle, charDir ?? '', name, { isGroup: !!isGroup, groupId });
+        const options = { isGroup: !!isGroup, groupId };
         const cleanedMessages = messages.map(m => stripLukerGenerationIdFromMessage(_.cloneDeep(m)));
         const incomingId = String(incomingGenerationId || '').trim();
+        const rowResult = await appendToRowChat(repo, handle, charDir ?? '', name, cleanedMessages,
+            force ? null : integritySlug || null, filePath, incomingId, chatMetadata, options);
+        if (rowResult) return { ...rowResult, rowStorage: true };
+        const existing = await repo.get(handle, charDir ?? '', name, options);
 
         // Integrity gate: if provided, the slug must match the chat's current
         // integrity. Force=true skips. Missing chat = creation, which always
@@ -2287,13 +2394,23 @@ router.post('/append', validateAvatarUrlMiddleware, async function (request, res
         }
 
         const repo = getChatRepo();
+        const cleanedMessages = messages.map(m => stripLukerGenerationIdFromMessage(_.cloneDeep(m)));
+        const rowResult = await appendToRowChat(repo, handle, cardName, fileNameRaw, cleanedMessages,
+            force ? null : slugRaw || null, chatFilePath, incomingId, chatMetadata);
+        if (rowResult) {
+            if (rowResult.appended) {
+                writeChatSyncState(chatFilePath, { integrity: rowResult.integrity, updated_at: Date.now() });
+                await backupRowChat(repo, handle, cardName, fileNameRaw, request.user.directories.backups);
+            }
+            await refreshRecentChatIndexEntry(request, chatFilePath, { avatar: String(request.body.avatar_url || '') });
+            acknowledgeGenerationFromValueOrPersistTarget(request, messages, buildCharacterPersistTargetHint(request));
+            return response.send({ ok: true, ...rowResult });
+        }
         const existing = await repo.get(handle, cardName, fileNameRaw);
 
         if (slugRaw && !force && existing && existing.integrity !== slugRaw) {
             throw createIntegrityMismatchError(chatFilePath, slugRaw);
         }
-
-        const cleanedMessages = messages.map(m => stripLukerGenerationIdFromMessage(_.cloneDeep(m)));
 
         if (!existing) {
             const header = createChatHeader(_.isObjectLike(chatMetadata) ? chatMetadata : {});
@@ -2387,6 +2504,7 @@ router.post('/append', validateAvatarUrlMiddleware, async function (request, res
             integrity: newIntegrity,
         });
     } catch (error) {
+        if (error instanceof ConflictError) return sendRepoIntegrityConflict(response, error);
         if (error instanceof IntegrityMismatchError) {
             return sendIntegrityConflict(response, error);
         }
@@ -2419,13 +2537,23 @@ router.post('/patch', validateAvatarUrlMiddleware, async function (request, resp
         }
 
         const repo = getChatRepo();
+        const sanitizedOperations = sanitizeOperationsAgainstLukerGenerationId(operations);
+        const rowResult = await patchRowChat(repo, handle, cardName, fileNameRaw, force ? null : slugRaw || null,
+            sanitizedOperations, chatMetadata);
+        if (rowResult) {
+            if (sanitizedOperations.length) writeChatSyncState(chatFilePath, { integrity: rowResult.integrity, updated_at: Date.now() });
+            if (incomingId) writeLastChatGenerationId(chatFilePath, incomingId);
+            if (sanitizedOperations.length) await backupRowChat(repo, handle, cardName, fileNameRaw, request.user.directories.backups);
+            await refreshRecentChatIndexEntry(request, chatFilePath, { avatar: String(request.body.avatar_url || '') });
+            acknowledgeGenerationFromValueOrPersistTarget(request, operations, buildCharacterPersistTargetHint(request));
+            return response.send({ ok: true, ...rowResult });
+        }
         const existing = await repo.get(handle, cardName, fileNameRaw);
 
         if (slugRaw && !force && existing && existing.integrity !== slugRaw) {
             throw createIntegrityMismatchError(chatFilePath, slugRaw);
         }
 
-        const sanitizedOperations = sanitizeOperationsAgainstLukerGenerationId(operations);
         if (sanitizedOperations.length === 0) {
             if (incomingId) writeLastChatGenerationId(chatFilePath, incomingId);
             const currentIntegrity = existing ? existing.integrity : '';
@@ -2504,6 +2632,9 @@ router.post('/patch', validateAvatarUrlMiddleware, async function (request, resp
             integrity: newIntegrity,
         });
     } catch (error) {
+        if (error instanceof ConflictError) return sendRepoIntegrityConflict(response, error);
+        if (isChatStatePatchConflictError(error)) return response.status(409).send({ error: 'Chat patch conflict.' });
+        if (isJsonPatchValidationError(error)) return response.status(400).send({ error: 'Invalid chat patch payload.' });
         if (error instanceof IntegrityMismatchError) {
             return sendIntegrityConflict(response, error);
         }
@@ -2534,6 +2665,12 @@ router.post('/meta', validateAvatarUrlMiddleware, async function (request, respo
         // expects 404, but the legacy helper auto-created the chat on miss
         // — preserve that behavior by saving a header-only chat when missing.
         const repo = getChatRepo();
+        const rowResult = await editRowChatMetadata(repo, handle, cardName, fileName, force ? null : integritySlug,
+            current => ({ ...current, ...chatMetadata }));
+        if (rowResult) {
+            await refreshRecentChatIndexEntry(request, chatFilePath, { avatar: String(request.body.avatar_url || '') });
+            return response.send({ ok: true, updated: true, ...rowResult });
+        }
         const existing = await repo.get(handle, cardName, fileName);
         if (existing == null) {
             // Create header-only chat with the supplied metadata, matching the
@@ -2563,6 +2700,7 @@ router.post('/meta', validateAvatarUrlMiddleware, async function (request, respo
             integrity: result.integrity,
         });
     } catch (error) {
+        if (error instanceof ConflictError) return sendRepoIntegrityConflict(response, error);
         if (error instanceof IntegrityMismatchError) {
             return sendIntegrityConflict(response, error);
         }
@@ -2596,6 +2734,13 @@ router.post('/meta/patch', validateAvatarUrlMiddleware, async function (request,
         const force = Boolean(request.body.force);
 
         const repo = getChatRepo();
+        const rowResult = await editRowChatMetadata(repo, handle, cardName, fileName, force ? null : integritySlug,
+            current => applyJsonPatch(current, operations, true, false).newDocument);
+        if (rowResult) {
+            await backupRowChat(repo, handle, cardName, fileName, request.user.directories.backups);
+            await refreshRecentChatIndexEntry(request, chatFilePath, { avatar: String(request.body.avatar_url || '') });
+            return response.send({ ok: true, applied: operations.length, ...rowResult });
+        }
         const existing = await repo.get(handle, cardName, fileName);
         // Compute the new metadata by applying the JSON Patch to current
         // chat_metadata. If the chat is missing, seed an empty metadata
@@ -2672,6 +2817,9 @@ router.post('/meta/patch', validateAvatarUrlMiddleware, async function (request,
             integrity: result.integrity,
         });
     } catch (error) {
+        if (error instanceof ConflictError) return sendRepoIntegrityConflict(response, error);
+        if (isChatStatePatchConflictError(error)) return response.status(409).send({ error: 'Chat metadata patch conflict.' });
+        if (isJsonPatchValidationError(error)) return response.status(400).send({ error: 'Invalid metadata patch payload.' });
         if (error instanceof IntegrityMismatchError) {
             return sendIntegrityConflict(response, error);
         }
@@ -2899,13 +3047,13 @@ router.post('/state/patch', async function (request, response) {
             isGroup: repoKey.isGroup,
             groupId: repoKey.groupId,
         };
-        const { applied, created } = await engine.withTransaction(repoKey.handle, async (tx) => {
+        const { applied, created, rowStorage } = await engine.withTransaction(repoKey.handle, async (tx) => {
             const existing = await tx.getChatState(repoKeyForEngine, namespace);
             const existed = existing !== null && existing !== undefined;
             const state = (_.isObjectLike(existing) && !Array.isArray(existing)) ? existing : {};
             const result = applyChatStatePatch(state, operations);
             await tx.putChatState(repoKeyForEngine, namespace, result.state);
-            return { applied: result.applied, created: !existed };
+            return { applied: result.applied, created: !existed, rowStorage: !!tx.getRowChat?.(repoKeyForEngine) };
         });
 
         // State-only mutations don't change the chat document itself, but we
@@ -2914,9 +3062,15 @@ router.post('/state/patch', async function (request, response) {
         // state patch). Re-read the chat to serialize. If the parent chat
         // doesn't exist (legacy permissive sidecar write), skip silently.
         try {
-            const chatDoc = await getChatRepo().get(
+            const repo = getChatRepo();
+            const options = { isGroup: repoKey.isGroup, groupId: repoKey.groupId };
+            if (rowStorage) {
+                await backupRowChat(repo, repoKey.handle, repoKey.charDir ?? '', repoKey.name, request.user.directories.backups, options);
+                return response.send({ ok: true, applied, created });
+            }
+            const chatDoc = await repo.get(
                 repoKey.handle, repoKey.charDir ?? '', repoKey.name,
-                { isGroup: repoKey.isGroup, groupId: repoKey.groupId },
+                options,
             );
             if (chatDoc) {
                 const headerWithIntegrity = {
@@ -3630,7 +3784,7 @@ router.post('/group/append', async function (request, response) {
             return response.status(400).send({ error: 'No message payload found. Expected body.messages or body.message.' });
         }
 
-        const result = await appendMessagesToChatFile({
+        const { rowStorage, ...result } = await appendMessagesToChatFile({
             filePath: chatFilePath,
             messages,
             chatMetadata,
@@ -3648,18 +3802,24 @@ router.post('/group/append', async function (request, response) {
         // doesn't return the full header+body. Skip when the helper dedup'd
         // everything (no save happened).
         if (result?.created || (result?.appended ?? 0) > 0) {
-            try {
-                const chatDoc = await getChatRepo().get(handle, '', id, { isGroup: true, groupId: id });
-                if (chatDoc) {
-                    const headerWithIntegrity = {
-                        ...(chatDoc.header ?? {}),
-                        chat_metadata: applyIntegrityToMetadata(chatDoc.header?.chat_metadata, chatDoc.integrity),
-                    };
-                    const jsonlData = [headerWithIntegrity, ...(chatDoc.body ?? [])].map(m => JSON.stringify(m)).join('\n');
-                    getBackupFunction(handle, id)(request.user.directories.backups, id, jsonlData);
+            const options = { isGroup: true, groupId: id };
+            const repo = getChatRepo();
+            if (rowStorage) {
+                await backupRowChat(repo, handle, '', id, request.user.directories.backups, options);
+            } else {
+                try {
+                    const chatDoc = await repo.get(handle, '', id, options);
+                    if (chatDoc) {
+                        const headerWithIntegrity = {
+                            ...(chatDoc.header ?? {}),
+                            chat_metadata: applyIntegrityToMetadata(chatDoc.header?.chat_metadata, chatDoc.integrity),
+                        };
+                        const jsonlData = [headerWithIntegrity, ...(chatDoc.body ?? [])].map(m => JSON.stringify(m)).join('\n');
+                        getBackupFunction(handle, id)(request.user.directories.backups, id, jsonlData);
+                    }
+                } catch (backupErr) {
+                    console.error('Chat backup after group/append failed', backupErr);
                 }
-            } catch (backupErr) {
-                console.error('Chat backup after group/append failed', backupErr);
             }
         }
 
@@ -3667,6 +3827,7 @@ router.post('/group/append', async function (request, response) {
         acknowledgeGenerationFromValueOrPersistTarget(request, messages, buildGroupPersistTargetHint(request));
         return response.send({ ok: true, ...result });
     } catch (error) {
+        if (error instanceof ConflictError) return sendRepoIntegrityConflict(response, error);
         if (error instanceof IntegrityMismatchError) {
             return sendIntegrityConflict(response, error);
         }
@@ -3699,7 +3860,15 @@ router.post('/group/patch', async function (request, response) {
 
         // Apply the JSON patch to the live chat document {header, body}.
         const repo = getChatRepo();
-        const existing = await repo.get(handle, '', id, { isGroup: true, groupId: id });
+        const options = { isGroup: true, groupId: id };
+        const rowResult = await patchRowChat(repo, handle, '', id, force ? null : integritySlug || null, operations, chatMetadata, options);
+        if (rowResult) {
+            await backupRowChat(repo, handle, '', id, request.user.directories.backups, options);
+            await refreshRecentChatIndexEntry(request, chatFilePath);
+            acknowledgeGenerationFromValueOrPersistTarget(request, operations, buildGroupPersistTargetHint(request));
+            return response.send({ ok: true, ...rowResult });
+        }
+        const existing = await repo.get(handle, '', id, options);
         if (existing == null) {
             return response.status(400).send({ error: 'Chat not found.' });
         }
@@ -3765,6 +3934,9 @@ router.post('/group/patch', async function (request, response) {
             throw error;
         }
     } catch (error) {
+        if (error instanceof ConflictError) return sendRepoIntegrityConflict(response, error);
+        if (isChatStatePatchConflictError(error)) return response.status(409).send({ error: 'Chat patch conflict.' });
+        if (isJsonPatchValidationError(error)) return response.status(400).send({ error: 'Invalid chat patch payload.' });
         if (error instanceof IntegrityMismatchError) {
             return sendIntegrityConflict(response, error);
         }
@@ -3790,6 +3962,12 @@ router.post('/group/meta', async function (request, response) {
         const force = Boolean(request.body.force);
 
         const repo = getChatRepo();
+        const rowResult = await editRowChatMetadata(repo, handle, '', id, force ? null : integritySlug,
+            current => ({ ...current, ...chatMetadata }), { isGroup: true, groupId: id });
+        if (rowResult) {
+            await refreshRecentChatIndexEntry(request, chatFilePath);
+            return response.send({ ok: true, updated: true, ...rowResult });
+        }
         const existing = await repo.get(handle, '', id, { isGroup: true, groupId: id });
         if (existing == null) {
             // Create header-only group chat (legacy behavior auto-created on miss).
@@ -3820,6 +3998,7 @@ router.post('/group/meta', async function (request, response) {
             integrity: result.integrity,
         });
     } catch (error) {
+        if (error instanceof ConflictError) return sendRepoIntegrityConflict(response, error);
         if (error instanceof IntegrityMismatchError) {
             return sendIntegrityConflict(response, error);
         }
@@ -3849,6 +4028,14 @@ router.post('/group/meta/patch', async function (request, response) {
         const force = Boolean(request.body.force);
 
         const repo = getChatRepo();
+        const options = { isGroup: true, groupId: id };
+        const rowResult = await editRowChatMetadata(repo, handle, '', id, force ? null : integritySlug,
+            current => applyJsonPatch(current, operations, true, false).newDocument, options);
+        if (rowResult) {
+            await backupRowChat(repo, handle, '', id, request.user.directories.backups, options);
+            await refreshRecentChatIndexEntry(request, chatFilePath);
+            return response.send({ ok: true, applied: operations.length, ...rowResult });
+        }
         const existing = await repo.get(handle, '', id, { isGroup: true, groupId: id });
         const currentMetadata = existing?.header?.chat_metadata ?? {};
         let nextMetadata;
@@ -3914,6 +4101,9 @@ router.post('/group/meta/patch', async function (request, response) {
             integrity: result.integrity,
         });
     } catch (error) {
+        if (error instanceof ConflictError) return sendRepoIntegrityConflict(response, error);
+        if (isChatStatePatchConflictError(error)) return response.status(409).send({ error: 'Chat metadata patch conflict.' });
+        if (isJsonPatchValidationError(error)) return response.status(400).send({ error: 'Invalid metadata patch payload.' });
         if (error instanceof IntegrityMismatchError) {
             return sendIntegrityConflict(response, error);
         }

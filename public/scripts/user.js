@@ -1208,6 +1208,15 @@ export async function fetchStorageBackendStatus() {
     return response.json();
 }
 
+export async function startSqliteChatUpgrade() {
+    const response = await fetch('/api/users/storage/sqlite/convert-chats', {
+        method: 'POST',
+        headers: getRequestHeaders(),
+        body: JSON.stringify({ confirm: true }),
+    });
+    return { ok: response.ok, data: await response.json().catch(() => ({})) };
+}
+
 /**
  * Migrates all user data to another storage backend.
  * @param {string} targetMode fs, sqlite, mysql or postgres
@@ -1225,6 +1234,15 @@ export async function triggerStorageBackendMigration(targetMode, dbCreds = {}) {
     });
     const data = await response.json().catch(() => ({}));
     return { ok: response.ok, status: response.status, data };
+}
+
+/**
+ * Clears a retained migration state so an administrator can start with a new target.
+ * @returns {Promise<any>} Reset result
+ */
+export async function resetStorageBackendMigration() {
+    const response = await postUserApi('/api/users/storage/migrate/reset', { confirm: true });
+    return response.json();
 }
 
 /**

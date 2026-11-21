@@ -1536,7 +1536,7 @@ export async function createBackupArchive(handle, response, selectionInput = und
         if (dumpStream != null) {
             const engineMeta = {
                 engineKind: engine.kind,
-                schemaVersion: 1,
+                schemaVersion: await engine.getSchemaVersion?.() ?? 1,
                 createdAt: new Date().toISOString(),
                 handle,
             };

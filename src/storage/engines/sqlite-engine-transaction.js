@@ -3,6 +3,7 @@ import { assertSafeRepoNameShape } from '../name-validation.js';
 import { normalizeLookupText } from '../../util.js';
 import { chatHeaderWithIntegrity, chatLocation, parseChatDocument, parseChatJson } from './chat-record.js';
 import { registerSqlChatMove } from './chat-move.js';
+import { prepareChatMessages } from './sqlite-chat-messages.js';
 import { toSqlJsonPath } from './json-field-path.js';
 
 export class SqliteTransaction {
@@ -36,7 +37,7 @@ export class SqliteTransaction {
         if (key.kind === 'chat' && expectedIntegrity === null) {
             return { updated: this._h('chat', 'putResourceIfMatch').put(key, record, { ifAbsent: true }) };
         }
-        const existing = await this.getResource(key);
+        const existing = key.kind === 'chat' ? this.getChatVersion(key) : await this.getResource(key);
         if (expectedIntegrity === null) {
             if (existing !== null) return { updated: false };
         } else {
@@ -69,16 +70,23 @@ function chatKeyToParams(key) {
 
 export function registerChatHandler(tx) {
     const db = tx._db;
+    const messages = prepareChatMessages(db);
+    const params = key => Object.values(chatKeyToParams(key));
     const stmt = {
-        get: db.prepare(`SELECT doc, integrity, updated_at, created_at
+        get: db.prepare(`SELECT doc, integrity, updated_at, created_at, message_storage, message_bytes
                          FROM chats WHERE handle=? AND char_dir=? AND name=? AND is_group=? AND group_id=?`),
-        upsert: db.prepare(`INSERT INTO chats (handle, char_dir, name, is_group, group_id, doc, updated_at, created_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        version: db.prepare(`SELECT integrity, created_at, message_storage FROM chats
+                             WHERE handle=? AND char_dir=? AND name=? AND is_group=? AND group_id=?`),
+        rowChat: db.prepare(`SELECT doc, integrity, updated_at, created_at, message_bytes
+                             FROM chats WHERE handle=? AND char_dir=? AND name=? AND is_group=? AND group_id=? AND message_storage=1`),
+        upsert: db.prepare(`INSERT INTO chats (handle, char_dir, name, is_group, group_id, doc, updated_at, created_at, message_storage)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                             ON CONFLICT(handle, char_dir, name, is_group, group_id) DO UPDATE SET
                                 doc = excluded.doc, updated_at = excluded.updated_at`),
-        insert: db.prepare(`INSERT INTO chats (handle, char_dir, name, is_group, group_id, doc, updated_at, created_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        insert: db.prepare(`INSERT INTO chats (handle, char_dir, name, is_group, group_id, doc, updated_at, created_at, message_storage, message_bytes)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             ON CONFLICT(handle, char_dir, name, is_group, group_id) DO NOTHING`),
+        updateBytes: db.prepare('UPDATE chats SET message_bytes=? WHERE handle=? AND char_dir=? AND name=? AND is_group=? AND group_id=?'),
         del: db.prepare('DELETE FROM chats WHERE handle=? AND char_dir=? AND name=? AND is_group=? AND group_id=?'),
         listByUpdated: db.prepare(`SELECT char_dir, name, is_group, group_id, updated_at, created_at
                                    FROM chats WHERE handle=? ORDER BY updated_at DESC`),
@@ -103,14 +111,14 @@ export function registerChatHandler(tx) {
 
     tx._handlers.set('chat', {
         get(key) {
-            const p = chatKeyToParams(key);
-            const row = stmt.get.get(p.handle, p.char_dir, p.name, p.is_group, p.group_id);
+            const args = params(key);
+            const row = stmt.get.get(...args);
             if (!row) return null;
             const parsed = parseChatDocument(row.doc, key);
             return {
                 key,
                 header: parsed.header,
-                body: parsed.body,
+                body: row.message_storage === 1 ? messages.readBody(args, key) : parsed.body,
                 integrity: row.integrity ?? '',
                 updatedAt: row.updated_at,
                 createdAt: row.created_at,
@@ -123,16 +131,22 @@ export function registerChatHandler(tx) {
                 assertSafeRepoNameShape(key.charDir, { field: 'chat.charDir' });
                 assertSafeRepoNameShape(key.name, { field: 'chat.name' });
             }
-            const p = chatKeyToParams(key);
+            const args = params(key);
+            const existing = stmt.version.get(...args);
+            if (ifAbsent && existing) return false;
+            const storage = existing?.message_storage ?? 1;
             const headerWithIntegrity = chatHeaderWithIntegrity(record);
-            const doc = JSON.stringify({ header: headerWithIntegrity, body: record.body });
-            // Preserve existing created_at on upsert; only set fresh on first insert.
-            const existing = stmt.get.get(p.handle, p.char_dir, p.name, p.is_group, p.group_id);
+            const doc = JSON.stringify({ header: headerWithIntegrity, body: storage === 1 ? [] : record.body });
             const now = Date.now();
             const updatedAt = record.updatedAt ?? now;
             const createdAt = record.createdAt ?? existing?.created_at ?? now;
-            if (ifAbsent) return stmt.insert.run(p.handle, p.char_dir, p.name, p.is_group, p.group_id, doc, updatedAt, createdAt).changes > 0;
-            stmt.upsert.run(p.handle, p.char_dir, p.name, p.is_group, p.group_id, doc, updatedAt, createdAt);
+            if (ifAbsent) {
+                if (!stmt.insert.run(...args, doc, updatedAt, createdAt, storage, 0).changes) return false;
+            } else {
+                stmt.upsert.run(...args, doc, updatedAt, createdAt, storage);
+            }
+            if (storage === 1) stmt.updateBytes.run(messages.replaceAll(args, record.body), ...args);
+            if (ifAbsent) return true;
         },
         delete(key) {
             // FK CASCADE drops chat_states rows automatically when parent row goes.
@@ -184,6 +198,16 @@ export function registerChatHandler(tx) {
         },
     });
 
+    tx.getChatVersion = key => {
+        const row = stmt.version.get(...params(key));
+        return row ? { integrity: row.integrity ?? '', createdAt: row.created_at } : null;
+    };
+    tx.getRowChat = key => {
+        const args = params(key);
+        const row = stmt.rowChat.get(...args);
+        return row ? messages.read(args, key, row) : null;
+    };
+
     // Sidecar tx methods — direct on tx, matching FsTransaction surface.
     tx.hasChatResource = chatKey => {
         const p = chatKeyToParams(chatKey);
@@ -227,13 +251,13 @@ export function registerChatHandler(tx) {
         return stmt.listSidecars.all(p.handle, p.char_dir, p.name, p.is_group, p.group_id).map((r) => r.namespace);
     };
 
-    const params = key => { const p = chatKeyToParams(key); return [p.handle, p.char_dir, p.name, p.is_group, p.group_id]; };
     const moveStates = db.prepare('SELECT namespace, doc FROM chat_states WHERE handle=? AND char_dir=? AND name=? AND is_group=? AND group_id=?');
     registerSqlChatMove(tx, {
         readParent: key => stmt.get.get(...params(key)) ?? null,
         readStates: key => moveStates.all(...params(key)),
-        insertParent: (key, row) => stmt.insert.run(...params(key), row.doc, row.updated_at, row.created_at).changes > 0,
+        insertParent: (key, row) => stmt.insert.run(...params(key), row.doc, row.updated_at, row.created_at, row.message_storage, row.message_bytes).changes > 0,
         insertState: (key, state) => stmt.insertSidecar.run(...params(key), state.namespace, state.doc).changes > 0,
+        copyMessages: (source, destination) => messages.copy(params(source), params(destination)),
         deleteParent: key => stmt.del.run(...params(key)),
     });
 }
@@ -543,7 +567,7 @@ export function registerGroupHandler(tx) {
         // file here — best available proxy is length() of the serialized JSON doc.
         // The numbers DO NOT match FS; the frontend uses chat_size as a rough size
         // indicator only (not load-bearing).
-        listGroupChats: db.prepare(`SELECT group_id, updated_at, length(doc) AS doc_len
+        listGroupChats: db.prepare(`SELECT group_id, updated_at, length(doc) + message_bytes AS doc_len
                                     FROM chats WHERE handle=? AND is_group=1`),
     };
 

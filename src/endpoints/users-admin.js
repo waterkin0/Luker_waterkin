@@ -76,6 +76,7 @@ import { StatsRepo } from '../storage/repositories/stats-repo.js';
 import { MigrationRunner } from '../storage/migration/runner.js';
 import { acquireMigrationLock, releaseMigrationLock, makeHolderId, startHeartbeat, stopHeartbeat } from '../storage/migration/lock.js';
 import { persistStorageBackendToConfig, resolveStorageDbConfig } from '../storage/config-persistence.js';
+import { withWriterLock } from '../sync/in-progress-gate.js';
 import {
     computeFingerprint,
     createState,
@@ -939,6 +940,7 @@ router.post('/create', requireAdminMiddleware, async (request, response) => {
 
 router.post('/delete', requireAdminMiddleware, async (request, response) => {
     try {
+        if (_sqliteChatUpgrade?.running) return response.status(409).json({ error: 'sqlite_chat_upgrade_running' });
         if (!request.body.handle) {
             console.warn('Delete user failed: Missing required fields');
             return response.status(400).json({ error: 'Missing required fields' });
@@ -1072,9 +1074,9 @@ router.post('/announcements/delete', requireAdminMiddleware, async (request, res
 // they pick up `requireAdminMiddleware` automatically (same pattern as the
 // existing /storage/* user-account endpoints above).
 //
-// Concurrency model: a module-level `_migrationState` object holds resume
-// state for the in-flight migration (or null if none is running) and blocks
-// overlapping migrations whose target fingerprint differs. The migration
+// Concurrency model: `_migrationState` retains the running or failed attempt
+// so a matching target can resume. `_migrationActive` separately indicates
+// whether a migration HTTP request is currently executing. The migration
 // itself is synchronous from the HTTP caller's perspective — we don't return
 // until the per-user copy + verify pass is done (no SSE / progress stream).
 // The endpoint flips the global
@@ -1083,7 +1085,83 @@ router.post('/announcements/delete', requireAdminMiddleware, async (request, res
 // into a 503.
 
 let _migrationState = null;
+let _migrationActive = false;
 let _lastMigrationAt = null;
+let _sqliteChatUpgrade = null;
+
+async function scanSqliteChats(engine) {
+    const candidates = [];
+    let unavailableUsers = 0;
+    for (const handle of await getAllUserHandles()) {
+        try {
+            const count = engine.countLegacyChats(handle);
+            if (count > 0) candidates.push({ handle, count });
+        } catch (error) {
+            unavailableUsers++;
+            console.error(`Could not inspect SQLite chats for ${handle}:`, error);
+        }
+    }
+    return { candidates, unavailableUsers, pendingChats: candidates.reduce((sum, user) => sum + user.count, 0) };
+}
+
+async function sqliteChatUpgradeStatus(engine) {
+    if (engine.kind !== 'sqlite' || typeof engine.countLegacyChats !== 'function') return null;
+    const job = _sqliteChatUpgrade?.engine === engine ? _sqliteChatUpgrade.status : null;
+    if (_sqliteChatUpgrade?.running && job) return { ...job, running: true };
+    if (_migrationActive || isReadOnly()) return null;
+    try {
+        const { candidates, pendingChats, unavailableUsers } = await scanSqliteChats(engine);
+        return { ...job, running: false, pendingUsers: candidates.length, pendingChats, unavailableUsers };
+    } catch (error) {
+        console.error('Could not inspect SQLite chats:', error);
+        return { ...job, running: false, scanFailed: true };
+    }
+}
+
+async function runSqliteChatUpgrade(job, dataRoot, holderId) {
+    const { engine, status } = job;
+    let heartbeat;
+    try {
+        heartbeat = startHeartbeat({ dataRoot, holderId });
+        const { candidates, pendingChats, unavailableUsers } = await scanSqliteChats(engine);
+        Object.assign(status, { pendingUsers: candidates.length, pendingChats, unavailableUsers, stage: 'backup' });
+        status.failedUsers = unavailableUsers;
+        if (!candidates.length) return;
+
+        const root = path.join(dataRoot, '_storage-migrations');
+        await fsPromises.mkdir(root, { recursive: true });
+        const backupDir = await fsPromises.mkdtemp(path.join(root, 'sqlite-chats-'));
+        status.backupDirectory = `_storage-migrations/${path.basename(backupDir)}`;
+        for (const { handle } of candidates) {
+            status.stage = 'backup';
+            status.accountChats = 0;
+            try {
+                const result = await withWriterLock(getUserDirectories(handle).root, () =>
+                    engine.convertLegacyChats(handle, path.join(backupDir, handle, 'luker-storage.sqlite'), ({ stage, chats }) => {
+                        status.stage = stage;
+                        status.accountChats = chats ?? 0;
+                    }));
+                status.convertedChats += result.chats;
+            } catch (error) {
+                status.failedUsers++;
+                console.error(`SQLite chat conversion failed for ${handle}:`, error);
+            }
+        }
+    } catch (error) {
+        status.failed = true;
+        console.error('SQLite chat conversion failed:', error);
+    } finally {
+        stopHeartbeat(heartbeat);
+        try {
+            await releaseMigrationLock({ dataRoot, holderId });
+        } finally {
+            status.accountChats = 0;
+            status.stage = status.failed || status.failedUsers ? 'failed' : 'done';
+            setReadOnly(false);
+            job.running = false;
+        }
+    }
+}
 
 /**
  * Return the current engine mode by inspecting the live engine instance.
@@ -1113,13 +1191,45 @@ function buildRepos(engine) {
 }
 
 router.post('/storage/status', requireAdminMiddleware, async (_request, response) => {
+    const sqliteChatUpgrade = await sqliteChatUpgradeStatus(getStorageEngine());
     return response.send({
         currentMode: detectCurrentMode(),
-        migrationInProgress: _migrationState != null,
+        migrationInProgress: _migrationActive,
         readOnly: isReadOnly(),
         lastMigration: _lastMigrationAt,
         state: serializeStatus(_migrationState, Date.now()),
+        sqliteChatUpgrade,
     });
+});
+
+router.post('/storage/sqlite/convert-chats', requireAdminMiddleware, async (request, response) => {
+    if (request.body?.confirm !== true) return response.status(400).send({ error: 'conversion_requires_confirm' });
+    const engine = getStorageEngine();
+    if (engine.kind !== 'sqlite' || typeof engine.convertLegacyChats !== 'function') {
+        return response.status(409).send({ error: 'sqlite_not_active' });
+    }
+    if (_migrationActive || _sqliteChatUpgrade?.running || isReadOnly()) {
+        return response.status(409).send({ error: 'storage_operation_running' });
+    }
+    const dataRoot = globalThis.DATA_ROOT;
+    if (!dataRoot) return response.status(500).send({ error: 'data_root_missing' });
+    const holderId = makeHolderId();
+    try {
+        await acquireMigrationLock({ dataRoot, holderId });
+    } catch (error) {
+        console.error('Could not lock storage for SQLite chat conversion:', error);
+        return response.status(409).send({ error: 'migration_locked' });
+    }
+
+    const job = {
+        engine,
+        running: true,
+        status: { stage: 'scanning', convertedChats: 0, accountChats: 0, failedUsers: 0 },
+    };
+    _sqliteChatUpgrade = job;
+    setReadOnly(true);
+    void runSqliteChatUpgrade(job, dataRoot, holderId);
+    return response.status(202).send({ ok: true });
 });
 
 router.post('/storage/migrate', requireAdminMiddleware, async (request, response) => {
@@ -1182,7 +1292,7 @@ router.post('/storage/migrate', requireAdminMiddleware, async (request, response
     if (decision.kind === 'conflict') {
         return response.status(409).send({
             error: 'migration_in_progress_different_target',
-            message: 'a different migration target is already in progress; POST /storage/migrate/reset to clear',
+            message: 'a retained migration state exists for a different target; POST /storage/migrate/reset to clear',
             currentTargetMode: _migrationState.targetMode,
         });
     }
@@ -1218,10 +1328,12 @@ router.post('/storage/migrate', requireAdminMiddleware, async (request, response
     // a competing acquirer could evict us between per-user steps. Started
     // here (after acquire succeeded, so we never arm a timer that races a
     // 409 return) and stopped in the matching `finally` below.
-    const heartbeat = startHeartbeat({ dataRoot, holderId: lockHolderId });
-
+    let heartbeat = null;
     let destEngine;
+    _migrationActive = true;
     try {
+        heartbeat = startHeartbeat({ dataRoot, holderId: lockHolderId });
+
         const handles = await getAllUserHandles();
         if (decision.kind === 'fresh') {
             _migrationState = createState({
@@ -1370,8 +1482,15 @@ router.post('/storage/migrate', requireAdminMiddleware, async (request, response
         // means we can't race ourselves (a tick already fired but mid-acquire
         // would re-write the lockfile after release rms it). `stopHeartbeat`
         // is null-safe so this is fine even if we never got that far.
-        stopHeartbeat(heartbeat);
-        await releaseMigrationLock({ dataRoot, holderId: lockHolderId });
+        try {
+            stopHeartbeat(heartbeat);
+        } finally {
+            try {
+                await releaseMigrationLock({ dataRoot, holderId: lockHolderId });
+            } finally {
+                _migrationActive = false;
+            }
+        }
     }
 });
 
@@ -1380,6 +1499,12 @@ router.post('/storage/migrate/reset', requireAdminMiddleware, async (request, re
         return response.status(400).send({
             error: 'reset_requires_confirm',
             message: 'pass { confirm: true } to reset in-memory migration state',
+        });
+    }
+    if (_migrationActive || _sqliteChatUpgrade?.running) {
+        return response.status(409).send({
+            error: 'migration_running',
+            message: 'cannot reset migration state while a migration is running',
         });
     }
     _migrationState = null;

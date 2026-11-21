@@ -67,10 +67,8 @@ describe('SqliteEngine.closeHandle', () => {
         const replacementPath = path.join(tmpDir, 'replacement.sqlite');
         const replacement = new Database(replacementPath);
         replacement.pragma('journal_mode = WAL');
-        // `initSchema` only runs on `user_version === 0`; a freshly-
-        // created DB satisfies that, so the chats/settings/etc. tables
-        // land and `user_version` advances to 1 (matching the engine's
-        // expected schema).
+        // A fresh database starts at user_version=0 and initSchema applies
+        // all migrations required by this version of the engine.
         initSchema(replacement);
         replacement.prepare('INSERT INTO settings (handle, doc, updated_at) VALUES (?, ?, ?)')
             .run(handle, JSON.stringify({ marker: 'NEW' }), Date.now());

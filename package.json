@@ -162,6 +162,7 @@
         "plugins:install": "node plugins install",
         "storage:install-sqlite": "node scripts/install-sqlite.js",
         "storage:migrate": "node scripts/storage-migrate.js",
+        "storage:convert-sqlite-chats": "node scripts/convert-sqlite-chats.js",
         "storage:audit-names": "node scripts/audit-storage-names.js"
     },
     "bin": {

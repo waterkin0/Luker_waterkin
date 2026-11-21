@@ -34,6 +34,8 @@ import {
     requestSetUserQuota,
     requestSlugify,
     requestUpdateServerPlugin,
+    resetStorageBackendMigration,
+    startSqliteChatUpgrade,
     triggerStorageBackendMigration,
 } from './user.js';
 
@@ -188,6 +190,7 @@ export class AdminPages {
         this.filter = 'all';
         this.busy = new Set();
         this.migrating = false;
+        this.startingSqliteUpgrade = false;
         this.migrateResult = null;
         this.pollTimer = null;
         this.slugTimer = null;
@@ -382,6 +385,7 @@ export class AdminPages {
 
     /** Pushes a page for the user shown on the current page. */
     pushFor(view, params = {}) {
+        if (view === 'adminBackend' && !this.pollTimer) this.stale('backend');
         this.w.push(view, { handle: this.top.handle, ...params });
     }
 
@@ -1130,10 +1134,17 @@ export class AdminPages {
         const tp = this.top;
         tp.db ??= { mysqlUrl: '', mysqlPoolSize: '', postgresUrl: '', postgresPoolSize: '' };
         const running = this.migrating || s.migrationInProgress;
-        if (tp.target === s.currentMode) tp.target = null;
+        const locked = running || this.startingSqliteUpgrade || s.readOnly || s.sqliteChatUpgrade?.running;
+        const retainedState = s.state;
+        if (retainedState) tp.target = retainedState.targetMode;
+        else if (tp.target === s.currentMode) tp.target = null;
+        const migrateDisabled = !tp.target || locked || (retainedState && tp.target !== retainedState.targetMode);
+        const retainedNotice = retainedState && !running
+            ? '<div class="dw-banner error">' + ic('x') + '<span>' + t`An incomplete migration is retained. Resume it using the same target and connection details, or reset it before choosing another target.` + '</span></div>'
+            : '';
         const radio = mode => {
             const current = mode === s.currentMode;
-            return `<button class="dw-radio${tp.target === mode ? ' on' : ''}" data-act="adm-backend-target" data-mode="${mode}" ${current || running ? 'disabled' : ''}>
+            return `<button class="dw-radio${tp.target === mode ? ' on' : ''}" data-act="adm-backend-target" data-mode="${mode}" ${current || locked ? 'disabled' : ''}>
                 <span class="dw-ring"></span><span>${esc(modeLabel(mode))}</span>${current ? `<span class="dw-sp"></span><span class="dw-pilltag is-ok">${t`Current`}</span>` : ''}</button>`;
         };
         const db = tp.target === 'mysql' || tp.target === 'postgres' ? (() => {
@@ -1142,8 +1153,8 @@ export class AdminPages {
             return `<div class="dw-group">
                 <div class="dw-sec-title">${ic('db')}${pg ? t`PostgreSQL connection` : t`MySQL connection`}</div>
                 <div class="dw-grid-ep">
-                    <label class="dw-field"><span>URL</span><input class="dw-inp mono" data-model="top.db.${pre}Url" value="${esc(tp.db[`${pre}Url`])}" placeholder="${pg ? 'postgresql://user:pass@host:5432/luker' : 'mysql://user:pass@host:3306/luker'}" autocomplete="off" spellcheck="false" ${running ? 'disabled' : ''}></label>
-                    <label class="dw-field"><span>${t`Pool size`}</span><input class="dw-inp" type="number" min="1" data-model="top.db.${pre}PoolSize" value="${esc(tp.db[`${pre}PoolSize`])}" placeholder="10" ${running ? 'disabled' : ''}></label>
+                    <label class="dw-field"><span>URL</span><input class="dw-inp mono" data-model="top.db.${pre}Url" value="${esc(tp.db[`${pre}Url`])}" placeholder="${pg ? 'postgresql://user:pass@host:5432/luker' : 'mysql://user:pass@host:3306/luker'}" autocomplete="off" spellcheck="false" ${locked ? 'disabled' : ''}></label>
+                    <label class="dw-field"><span>${t`Pool size`}</span><input class="dw-inp" type="number" min="1" data-model="top.db.${pre}PoolSize" value="${esc(tp.db[`${pre}PoolSize`])}" placeholder="10" ${locked ? 'disabled' : ''}></label>
                 </div>
             </div>`;
         })() : '';
@@ -1153,19 +1164,55 @@ export class AdminPages {
                 <div class="dw-setrow"><span>${t`Read-Only`}</span><span class="dw-setrow-val">${s.readOnly ? `<span class="dw-pilltag is-warn">${t`yes`}</span>` : t`no`}</span></div>
                 <div class="dw-setrow"><span>${t`Last Migration`}</span><span class="dw-setrow-val">${esc(s.lastMigration ? new Date(s.lastMigration).toLocaleString() : t`(none)`)}</span></div>
             </div>
+            ${this.viewSqliteUpgrade(s.sqliteChatUpgrade, locked)}
             <section class="dw-sec"><div class="dw-sec-title">${t`Switch Backend`}</div>
                 <div class="dw-radios">${BACKEND_MODES.map(radio).join('')}</div>
             </section>
             ${db}
-            ${running ? this.migrationProgress(s) : ''}
+            ${retainedNotice}
+            ${retainedState ? this.migrationProgress(s, running) : (running ? this.migrationProgress(s, true) : '')}
             ${this.migrationResult()}
-            ${this.w.foot(`<button class="dw-btn danger solid big${running ? ' busy' : ''}" data-act="adm-migrate" ${tp.target && !running ? '' : 'disabled'}>${running ? ic('sync', 'dw-spin') : ic('db')}${running ? t`Migration in progress, do not refresh...` : t`Migrate Now`}</button>`)}`;
+            ${this.w.foot(`<div class="dw-actions"><button class="dw-btn danger solid big${running ? ' busy' : ''}" data-act="adm-migrate" ${migrateDisabled ? 'disabled' : ''}>${running ? ic('sync', 'dw-spin') : ic('db')}${running ? t`Migration in progress, do not refresh...` : (retainedState ? t`Resume Migration` : t`Migrate Now`)}</button>
+                ${retainedState && !locked ? `<button class="dw-btn big" data-act="adm-migrate-reset">${t`Reset Migration`}</button>` : ''}</div>`)}`;
     }
 
-    migrationProgress(status) {
+    viewSqliteUpgrade(upgrade, locked) {
+        if (!upgrade) return '';
+        if (this.startingSqliteUpgrade || upgrade.running) {
+            const stage = upgrade.running ? upgrade.stage : 'scanning';
+            const detail = {
+                scanning: t`Checking for legacy chats…`,
+                backup: t`Backing up SQLite data…`,
+                converting: t`Converting chat messages…`,
+                checking: t`Verifying converted chats…`,
+            }[stage];
+            const count = (upgrade.convertedChats || 0) + (upgrade.accountChats || 0);
+            return `<div class="dw-banner dw-adm-sqlite" role="status">${ic('sync', 'dw-spin')}
+                <span><strong>${t`SQLite chat conversion in progress`}</strong>${esc(detail)}
+                ${upgrade.running && upgrade.pendingChats ? esc(t`${count} of ${upgrade.pendingChats} chats processed.`) : ''}</span></div>`;
+        }
+        const backup = upgrade.backupDirectory ? `<small>${t`Backup folder`} <code>${esc(upgrade.backupDirectory)}</code></small>` : '';
+        let result = '';
+        if (upgrade.stage === 'failed') {
+            result = `<div class="dw-banner error dw-adm-sqlite" role="status">${ic('x')}
+                <span><strong>${t`SQLite chat conversion did not finish`}</strong>${t`Check the server logs, then retry the remaining chats.`}${backup}</span></div>`;
+        } else if (upgrade.stage === 'done' && upgrade.convertedChats) {
+            result = `<div class="dw-banner dw-adm-sqlite" role="status">${ic('check')}
+                <span><strong>${esc(t`Converted ${upgrade.convertedChats} SQLite chats.`)}</strong>${backup}</span></div>`;
+        }
+        const warning = upgrade.scanFailed || upgrade.unavailableUsers
+            ? `<div class="dw-banner error">${ic('warn')}<span>${t`Some SQLite data could not be checked. Check the server logs and refresh this page.`}</span></div>` : '';
+        const pending = upgrade.pendingChats > 0
+            ? `<div class="dw-banner warning dw-adm-sqlite">${ic('warn')}
+                <span><strong>${t`Legacy SQLite chat format detected`}</strong>${esc(t`${upgrade.pendingChats} chats across ${upgrade.pendingUsers} accounts still use the legacy format.`)}</span>
+                <button class="dw-btn sm" data-act="adm-convert-sqlite-chats" ${locked ? 'disabled' : ''}>${ic('db')}${t`Convert SQLite chats`}</button></div>` : '';
+        return result + warning + pending;
+    }
+
+    migrationProgress(status, active = true) {
         const state = status?.state;
         if (!state?.perUser) {
-            return `<div class="dw-banner">${ic('sync', 'dw-spin')}<span>${t`Migration in progress. This may take several minutes.`}</span></div>`;
+            return `<div class="dw-banner">${active ? ic('sync', 'dw-spin') : ic('x')}<span>${active ? t`Migration in progress. This may take several minutes.` : t`The previous migration attempt did not finish.`}</span></div>`;
         }
         const handles = Object.keys(state.perUser);
         const done = handles.filter(h => state.perUser[h]?.status === 'done').length;
@@ -1174,11 +1221,11 @@ export class AdminPages {
         const stateTag = e => ({
             done: `<span class="dw-pilltag is-ok">${t`done`}</span>`,
             failed: `<span class="dw-pilltag is-bad">${t`failed`}</span>`,
-            in_flight: `<span class="dw-pilltag is-warn">${ic('sync', 'dw-spin')}${t`in flight`}${e.stage ? ` · ${esc(e.stage)}` : ''}</span>`,
+            in_flight: `<span class="dw-pilltag is-warn">${active ? ic('sync', 'dw-spin') : ''}${active ? t`in flight` : t`Interrupted`}${e.stage ? ' · ' + esc(e.stage) : ''}</span>`,
         })[e.status] || `<span class="dw-pilltag">${t`pending`}</span>`;
         return `
             <div class="dw-progress">
-                <div class="dw-progress-line">${ic('sync', 'dw-spin')}<span>${t`Progress:`} ${done}/${handles.length} ${t`done`}${failed ? `, ${failed} ${t`failed`}` : ''}</span><span class="dw-sp"></span>
+                <div class="dw-progress-line">${active ? ic('sync', 'dw-spin') : ic('x')}<span>${active ? t`Progress:` : t`Previous attempt:`} ${done}/${handles.length} ${t`done`}${failed ? ', ' + failed + ' ' + t`failed` : ''}</span><span class="dw-sp"></span>
                     <span>${esc(modeLabel(state.targetMode))}${typeof state.staleSeconds === 'number' ? ` · ${t`last progress`} ${state.staleSeconds}s` : ''}</span></div>
                 <div class="dw-stages"><div class="dw-stage now" style="--p:${pct}%"></div></div>
             </div>
@@ -1217,14 +1264,14 @@ export class AdminPages {
     /** Polls the backend status while a migration runs (also one started elsewhere). */
     watchMigration() {
         const s = this.res.backend?.data;
-        if (this.pollTimer || !(this.migrating || s?.migrationInProgress)) return;
+        if (this.pollTimer || !(this.migrating || s?.migrationInProgress || this.startingSqliteUpgrade || s?.sqliteChatUpgrade?.running)) return;
         const poll = async () => {
             try {
                 const next = await fetchStorageBackendStatus();
                 if (!this.pollTimer) return;
                 this.res.backend = { data: next };
                 if (this.top.view === 'adminBackend') this.redraw();
-                if (!next.migrationInProgress && !this.migrating) {
+                if (!next.migrationInProgress && !this.migrating && !next.sqliteChatUpgrade?.running && !this.startingSqliteUpgrade) {
                     this.pollTimer = null;
                     return;
                 }
@@ -1236,14 +1283,42 @@ export class AdminPages {
         this.pollTimer = setTimeout(poll, 1000);
     }
 
+    async convertSqliteChatsGo() {
+        const status = this.res.backend?.data;
+        if (this.startingSqliteUpgrade || status?.readOnly || status?.migrationInProgress || !status?.sqliteChatUpgrade?.pendingChats) return;
+        const confirmed = await this.w.confirm({
+            title: t`Convert legacy SQLite chats?`,
+            text: t`Convert legacy chats for all affected accounts. The server saves a backup first and pauses writes during conversion. Large chats may take several minutes.`,
+            ok: t`Convert SQLite chats`,
+        });
+        if (!confirmed) return;
+        this.startingSqliteUpgrade = true;
+        this.redraw();
+        try {
+            const response = await startSqliteChatUpgrade();
+            if (!response.ok) {
+                const busy = ['migration_locked', 'storage_operation_running'].includes(response.data?.error);
+                this.w.toast(busy ? t`Another storage operation is running. Try again after it finishes.` : t`Could not start SQLite chat conversion. Check the server logs and refresh this page.`, true);
+            }
+        } catch (error) {
+            this.w.toast(errText(error), true);
+        } finally {
+            this.startingSqliteUpgrade = false;
+            await this.load('backend');
+        }
+    }
+
     async migrateGo() {
         const tp = this.top;
         const target = tp.target;
         if (!target) return this.w.toast(t`Select a target backend mode.`, true);
+        const resuming = Boolean(this.res.backend?.data?.state);
         const ok = await this.w.confirm({
-            title: t`Switch to ${modeLabel(target)}?`,
-            text: t`Migrate ALL user data to ${target}? A backup will be saved permanently under the data-root _storage-migrations directory. This may take several minutes for large installs and the server will reject writes until it finishes.`,
-            ok: t`Migrate Now`,
+            title: resuming ? t`Resume this incomplete migration?` : t`Switch to ${modeLabel(target)}?`,
+            text: resuming
+                ? t`Resume with the same target and connection details. Completed users will be skipped; users that did not finish will be retried.`
+                : t`Migrate ALL user data to ${target}? A backup will be saved permanently under the data-root _storage-migrations directory. This may take several minutes for large installs and the server will reject writes until it finishes.`,
+            ok: resuming ? t`Resume Migration` : t`Migrate Now`,
             danger: true,
         });
         if (!ok) return;
@@ -1262,8 +1337,29 @@ export class AdminPages {
             this.migrating = false;
             clearTimeout(this.pollTimer);
             this.pollTimer = null;
-            if (tp.target) tp.target = null;
             await this.load('backend');
+            tp.target = this.res.backend?.data?.state?.targetMode ?? null;
+            this.redraw();
+        }
+    }
+
+    async resetMigrationGo() {
+        if (this.migrating || this.res.backend?.data?.migrationInProgress) return;
+        const ok = await this.w.confirm({
+            title: t`Reset Migration`,
+            text: t`Resetting discards the saved resume progress. The next migration starts as a new attempt.`,
+            ok: t`Reset Migration`,
+            danger: true,
+        });
+        if (!ok) return;
+        try {
+            await resetStorageBackendMigration();
+            this.migrateResult = null;
+            this.top.target = null;
+            await this.load('backend');
+            this.w.toast(t`Migration state cleared.`);
+        } catch (err) {
+            this.w.toast(errText(err), true);
         }
     }
 
@@ -1394,6 +1490,8 @@ export class AdminPages {
                 this.top.target = el.dataset.mode;
                 return this.w.rerender();
             case 'adm-migrate': return this.migrateGo();
+            case 'adm-convert-sqlite-chats': return this.convertSqliteChatsGo();
+            case 'adm-migrate-reset': return this.resetMigrationGo();
             case 'adm-migrate-x':
                 this.migrateResult = null;
                 return this.w.rerender();

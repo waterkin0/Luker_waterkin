@@ -3,9 +3,10 @@ import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import os from 'node:os';
 import { randomBytes } from 'node:crypto';
+import { Worker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import { SqliteTransaction } from './sqlite-engine-transaction.js';
-import { initSchema } from './sqlite-schema.js';
+import { CURRENT_SCHEMA_VERSION, initSchema } from './sqlite-schema.js';
 
 export class SqliteEngine {
     constructor({ directoriesByHandle }) {
@@ -47,6 +48,48 @@ export class SqliteEngine {
         if (handle === undefined || handle === null) return;
         const db = this._dbFor(handle);
         db.prepare('SELECT 1').get();
+    }
+
+    getSchemaVersion() {
+        return CURRENT_SCHEMA_VERSION;
+    }
+
+    countLegacyChats(handle) {
+        const databasePath = path.join(this._directoriesByHandle(handle).root, 'luker-storage.sqlite');
+        if (!fs.existsSync(databasePath)) return 0;
+        const existing = this._dbs.get(handle);
+        const db = existing ?? new Database(databasePath, { readonly: true, fileMustExist: true });
+        try {
+            const version = db.pragma('user_version', { simple: true });
+            if (version === 1) return db.prepare('SELECT count(*) AS count FROM chats').get().count;
+            if (version !== CURRENT_SCHEMA_VERSION) throw new Error(`Unsupported SQLite schema version ${version}`);
+            return db.prepare('SELECT count(*) AS count FROM chats WHERE message_storage=0').get().count;
+        } finally {
+            if (!existing) db.close();
+        }
+    }
+
+    convertLegacyChats(handle, backupPath, onProgress) {
+        return this._enqueue(handle, async () => {
+            const databasePath = this._dbFor(handle).name;
+            const worker = new Worker(new URL('./sqlite-chat-conversion-worker.js', import.meta.url), {
+                workerData: { databasePath, backupPath },
+                execArgv: [],
+            });
+            return new Promise((resolve, reject) => {
+                let result;
+                let failure;
+                worker.on('message', message => {
+                    if (message.result) result = message.result;
+                    else onProgress?.(message);
+                });
+                worker.once('error', error => { failure = error; });
+                worker.once('exit', code => {
+                    if (code === 0 && result) resolve(result);
+                    else reject(failure ?? new Error(`SQLite conversion worker exited with code ${code}`));
+                });
+            });
+        });
     }
 
     /**
@@ -136,15 +179,19 @@ export class SqliteEngine {
         }
     }
 
-    async withTransaction(handle, fn) {
-        const db = this._dbFor(handle);
-        const tx = new SqliteTransaction({ db, handle, directoriesByHandle: this._directoriesByHandle });
-        // Serialize transactions per-handle: chain onto the previous tail
-        // and replace it with our own. Independent of `await`-scheduling
-        // order across the event loop, only one BEGIN/COMMIT pair runs at
-        // a time per DB.
+    _enqueue(handle, fn) {
+        // Conversion shares the queue so the main thread never attempts
+        // BEGIN IMMEDIATE while its own worker is holding the database lock.
         const prev = this._txTail.get(handle) || Promise.resolve();
-        const run = prev.then(async () => {
+        const run = prev.then(fn);
+        this._txTail.set(handle, run.catch(() => {}));
+        return run;
+    }
+
+    withTransaction(handle, fn) {
+        return this._enqueue(handle, async () => {
+            const db = this._dbFor(handle);
+            const tx = new SqliteTransaction({ db, handle, directoriesByHandle: this._directoriesByHandle });
             // better-sqlite3 `db.transaction()` only wraps sync functions; we need to
             // await an async closure, so drive BEGIN/COMMIT/ROLLBACK manually.
             db.exec('BEGIN IMMEDIATE');
@@ -157,10 +204,6 @@ export class SqliteEngine {
                 throw err;
             }
         });
-        // Swallow rejection on the tail so a failed tx doesn't poison the
-        // next caller's promise chain.
-        this._txTail.set(handle, run.catch(() => {}));
-        return run;
     }
 
     close() {

@@ -3,7 +3,7 @@ import { assertSafeRepoNameShape } from '../name-validation.js';
 import { chatLocation, parseChatDocument, parseChatJson } from './chat-record.js';
 
 // Native rows stay transaction-private; ordinary resource records carry no copy data.
-export function registerSqlChatMove(tx, { readParent, readStates, insertParent, insertState, deleteParent }) {
+export function registerSqlChatMove(tx, { readParent, readStates, insertParent, insertState, copyMessages, deleteParent }) {
     const snapshots = new WeakMap();
     const select = async key => {
         const row = await readParent(key);
@@ -18,7 +18,7 @@ export function registerSqlChatMove(tx, { readParent, readStates, insertParent, 
     };
     const assertSourceUnchanged = async snapshot => {
         const current = await select(snapshot.key);
-        if (current === null || ['doc', 'integrity', 'updated_at', 'created_at'].some(field => current.row[field] !== snapshot.row[field])
+        if (current === null || ['doc', 'integrity', 'updated_at', 'created_at', 'message_storage', 'message_bytes'].some(field => current.row[field] !== snapshot.row[field])
             || current.states.length !== snapshot.states.length
             || current.states.some((state, index) => state.namespace !== snapshot.states[index].namespace || state.doc !== snapshot.states[index].doc)) {
             throw new ConflictError('rename_source_changed', snapshot.key);
@@ -41,6 +41,7 @@ export function registerSqlChatMove(tx, { readParent, readStates, insertParent, 
         }
         await assertSourceUnchanged(snapshot);
         if (!await insertParent(key, snapshot.row)) return { updated: false };
+        if (snapshot.row.message_storage === 1) copyMessages(snapshot.key, key);
         for (const state of snapshot.states) {
             if (!await insertState(key, state)) throw new ConflictError('rename_target_exists', { ...key, namespace: state.namespace });
         }

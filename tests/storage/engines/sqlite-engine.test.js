@@ -47,9 +47,9 @@ describe('SqliteEngine scaffolding', () => {
         engine2.close();
     });
 
-    test('schema is initialized on first open (user_version === 1)', () => {
+    test('schema is initialized on first open (user_version === 2)', () => {
         engine._dbFor(handle);
-        expect(engine._dbs.get(handle).pragma('user_version', { simple: true })).toBe(1);
+        expect(engine._dbs.get(handle).pragma('user_version', { simple: true })).toBe(2);
     });
 
     test('schema is idempotent — reopen on existing db does not error', () => {

@@ -241,6 +241,23 @@ svg.dw-ic.dw-adm-chev {
     overflow-wrap: anywhere;
 }
 
+.dw-banner.dw-adm-sqlite {
+    flex-wrap: wrap;
+}
+
+.dw-adm-sqlite > span {
+    flex-basis: 220px;
+}
+
+.dw-adm-sqlite strong,
+.dw-adm-sqlite small {
+    display: block;
+}
+
+.dw-adm-sqlite code {
+    overflow-wrap: anywhere;
+}
+
 @container (max-width: 600px) {
     .dw-adm-tiles {
         grid-template-columns: repeat(2, minmax(0, 1fr));

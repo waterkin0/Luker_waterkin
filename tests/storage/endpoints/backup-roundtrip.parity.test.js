@@ -225,7 +225,7 @@ describe.each(ENDPOINT_HARNESSES)('backup/restore roundtrip on $name', ({ mode }
             expect(metaBuf).not.toBeNull();
             const meta = JSON.parse(metaBuf.toString('utf8'));
             expect(meta.engineKind).toBe(mode);
-            expect(meta.schemaVersion).toBe(1);
+            expect(meta.schemaVersion).toBe(mode === 'sqlite' ? 2 : 1);
             expect(meta.handle).toBe(harness.handle);
             expect(typeof meta.createdAt).toBe('string');
 

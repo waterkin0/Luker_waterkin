@@ -61,10 +61,7 @@ export async function snapshotUser({ handle, userRoot, backupRoot, engine = null
             const metaPath = path.join(dest, ENGINE_META_ENTRY);
             const meta = {
                 engineKind: engine.kind,
-                // schemaVersion is fixed at 1 today. A future change will route
-                // this through a CURRENT_SCHEMA_VERSION constant so dumps and
-                // restores can refuse mismatched schema generations.
-                schemaVersion: 1,
+                schemaVersion: await engine.getSchemaVersion?.() ?? 1,
                 createdAt: new Date().toISOString(),
                 handle,
             };
