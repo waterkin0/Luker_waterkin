@@ -12789,7 +12789,8 @@ function attachChatMessagePatchTests(previousMessages, operations) {
         guardedOperations.push(operation);
 
         try {
-            const patchResult = applyJsonPatch(workingMessages, [operation], true, false);
+            // The working array already belongs to this simulation.
+            const patchResult = applyJsonPatch(workingMessages, [operation], true, true);
             if (Array.isArray(patchResult?.newDocument)) {
                 workingMessages = patchResult.newDocument;
             }
