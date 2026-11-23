@@ -1,4 +1,4 @@
-import { characters, chatElement, eventSource, event_types, getCurrentChatId, messageFormatting, redisplayChat, reloadCurrentChat, saveSettingsDebounced, this_chid, unshallowCharacter } from '../../../script.js';
+import { characters, chat, chatElement, eventSource, event_types, getCurrentChatId, messageFormatting, reformatChatMessage, reloadCurrentChat, saveSettingsDebounced, this_chid, unshallowCharacter } from '../../../script.js';
 import { extension_settings, renderExtensionTemplateAsync } from '../../extensions.js';
 import { selected_group } from '../../group-chats.js';
 import { callGenericPopup, POPUP_RESULT, Popup, POPUP_TYPE } from '../../popup.js';
@@ -9,10 +9,11 @@ import { SlashCommandEnumValue, enumTypes } from '../../slash-commands/SlashComm
 import { SlashCommandParser } from '../../slash-commands/SlashCommandParser.js';
 import { download, equalsIgnoreCaseAndAccents, escapeHtml, getFileText, getSortableDelay, isFalseBoolean, isTrueBoolean, regexFromString, setInfoBlock, uuidv4 } from '../../utils.js';
 import { allowPresetScripts, allowScopedScripts, disallowPresetScripts, disallowScopedScripts, getCurrentPresetAPI, getCurrentPresetName, getPluginLanes, getRegexScripts, getRuntimeRegexScripts, getScriptsByType, isPresetScriptsAllowed, isScopedScriptsAllowed, regex_placement, RegexProvider, REGEX_RUNTIME_SCRIPTS_CHANGED_EVENT, runRegexScript, saveScriptsByType, SCRIPT_TYPE_UNKNOWN, SCRIPT_TYPES, substitute_find_regex } from './engine.js';
-import { REGEX_ALLOW_SLOW_SCRIPT_EVENT, REGEX_HARD_THRESHOLD_MS, REGEX_OPEN_SCRIPT_EVENT, resetAllRegexScriptState, resetRegexScriptState } from './redos-reporter.js';
+import { isRegexScriptPaused, REGEX_ALLOW_SLOW_SCRIPT_EVENT, REGEX_HARD_THRESHOLD_MS, REGEX_OPEN_SCRIPT_EVENT, resetAllRegexScriptState, resetRegexScriptState } from './redos-reporter.js';
 import { getCurrentLocale, t, translate } from '../../i18n.js';
 import { accountStorage } from '../../util/AccountStorage.js';
 import { getPresetManager } from '../../preset-manager.js';
+import { computeDepthsFromEnd } from '../../lib/chat-regex.js';
 
 // Re-exports for legacy extensions
 export { getRegexScripts };
@@ -714,6 +715,8 @@ class RegexPresetManager {
 
 const presetManager = new RegexPresetManager();
 let pendingRegexChatReload = false;
+let pendingDisplayInvalidation = false;
+let displayedRuleSignature;
 let regexReloadOnSettingsCloseBound = false;
 let regexScriptsRenderRequestId = 0;
 
@@ -721,69 +724,71 @@ function isRegexSettingsPanelOpen() {
     return jQuery('#rm_extensions_block').hasClass('openDrawer');
 }
 
-async function rerenderVisibleRegexChatMessages() {
-    const firstVisibleMessage = chatElement.children('.mes').first();
-    if (!firstVisibleMessage.length) {
-        return true;
-    }
-
-    const startIndex = Number(firstVisibleMessage.attr('mesid'));
-    if (!Number.isInteger(startIndex) || startIndex < 0) {
-        return false;
-    }
-
-    const previousTop = firstVisibleMessage.get(0)?.getBoundingClientRect?.().top;
-    await redisplayChat({ startIndex, fade: false });
-
-    // redisplayChat is silent; mirror reloadCurrentChat's CHAT_LOADED emission so
-    // extensions that re-process rendered HTML (e.g. JS-Slash-Runner iframe runtime)
-    // get a chance to rebuild after a regex change. Solo-chat path only — group
-    // chats don't receive CHAT_LOADED from getGroupChat either.
-    if (typeof this_chid !== 'undefined' && characters[this_chid]) {
-        eventSource.emit(event_types.CHAT_LOADED, { detail: { id: this_chid, character: characters[this_chid] } });
-    }
-
-    if (!Number.isFinite(previousTop)) {
-        return true;
-    }
-
-    const anchorAfterRerender = chatElement.children(`.mes[mesid="${startIndex}"]`).first();
-    if (!anchorAfterRerender.length) {
-        return true;
-    }
-
-    const nextTop = anchorAfterRerender.get(0)?.getBoundingClientRect?.().top;
-    if (!Number.isFinite(nextTop)) {
-        return true;
-    }
-
-    const offsetDelta = nextTop - previousTop;
-    if (Math.abs(offsetDelta) > 0.5) {
-        chatElement.scrollTop((chatElement.scrollTop() || 0) + offsetDelta);
-    }
-
-    return true;
+function getDisplayRuleSignature() {
+    const scripts = getRegexScripts({ allowedOnly: true });
+    return JSON.stringify(scripts
+        .filter(script => script.markdownOnly && !script.disabled && script.findRegex)
+        .map(script => [script.id, script.findRegex, script.replaceString, script.trimStrings,
+            script.placement, script.substituteRegex, script.minDepth, script.maxDepth, isRegexScriptPaused(script.id)]));
 }
 
-async function requestRegexChatReload({ force = false } = {}) {
+async function rerenderVisibleRegexChatMessages() {
+    const container = chatElement[0];
+    const elements = chatElement.children('.mes[mesid]').toArray();
+    if (!elements.length) return;
+
+    const bottom = container.scrollHeight - container.clientHeight - container.scrollTop;
+    const containerTop = container.getBoundingClientRect().top;
+    const anchor = elements.find(element => element.getBoundingClientRect().bottom > containerTop);
+    const anchorTop = anchor?.getBoundingClientRect().top;
+    const depths = computeDepthsFromEnd(chat);
+    const changed = [];
+    for (const element of elements) {
+        const id = Number(element.getAttribute('mesid'));
+        if (reformatChatMessage(element, id, depths[id])) changed.push(id);
+    }
+    if (!changed.length) return;
+
+    const event = event_types.CHAT_MESSAGES_REFORMATTED;
+    if (eventSource.getListenersMeta(event).length > 0) {
+        await eventSource.emit(event, changed);
+    } else if (this_chid !== undefined && characters[this_chid]) {
+        // Compatibility with older extensions that only refresh on chatLoaded.
+        await eventSource.emit(event_types.CHAT_LOADED, { detail: { id: this_chid, character: characters[this_chid] } });
+    }
+    if (!anchor?.isConnected) return;
+    if (bottom < 5) {
+        container.scrollTop = container.scrollHeight - container.clientHeight;
+    } else {
+        container.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
+    }
+}
+
+async function requestRegexChatReload({ force = false, invalidateDisplay = false } = {}) {
     if (!getCurrentChatId()) {
         pendingRegexChatReload = false;
+        pendingDisplayInvalidation = false;
         return;
     }
 
+    pendingDisplayInvalidation ||= invalidateDisplay;
     if (!force && isRegexSettingsPanelOpen()) {
         pendingRegexChatReload = true;
         return;
     }
 
     pendingRegexChatReload = false;
+    const invalidate = pendingDisplayInvalidation;
+    pendingDisplayInvalidation = false;
     try {
-        const rerendered = await rerenderVisibleRegexChatMessages();
-        if (rerendered) {
-            return;
-        }
+        const signature = getDisplayRuleSignature();
+        if (!invalidate && displayedRuleSignature === signature) return;
+        displayedRuleSignature = signature;
+        await rerenderVisibleRegexChatMessages();
+        return;
     } catch (error) {
-        console.warn('[Regex] Visible chat rerender failed, falling back to full reload', error);
+        displayedRuleSignature = undefined;
+        console.warn('[Regex] Visible chat reformat failed, falling back to full reload', error);
     }
 
     await reloadCurrentChat();
@@ -1967,6 +1972,7 @@ async function onRegexDebuggerOpenClick() {
 
         saveSettingsDebounced();
         await loadRegexScripts();
+        await requestRegexChatReload();
         toastr.success(t`Regex script order saved!`);
 
         const currentPopupContent = $('div:has(> #regex_debugger_rules)');
@@ -2350,7 +2356,7 @@ function notifyReloadCurrentChat(presetName) {
         {
             timeOut: 5000,
             escapeHtml: false,
-            onclick: reloadCurrentChat,
+            onclick: () => requestRegexChatReload({ force: true }),
         });
 }
 
@@ -2877,7 +2883,7 @@ export async function init() {
             extension_settings.regex_perf_detection = enabled;
             if (!enabled) {
                 resetAllRegexScriptState();
-                void requestRegexChatReload();
+                void requestRegexChatReload({ invalidateDisplay: true });
             }
             saveSettingsDebounced();
         });
@@ -3108,7 +3114,7 @@ export async function init() {
         void refreshRegexEditorUi();
         const requestReload = Boolean(event?.detail?.requestReload);
         if (requestReload) {
-            void requestRegexChatReload();
+            void requestRegexChatReload({ invalidateDisplay: true });
         }
     });
 
@@ -3147,7 +3153,7 @@ export async function init() {
         }
         // Re-render the chat so the script that was auto-paused applies to the
         // current message right away instead of only on the next generation.
-        void requestRegexChatReload();
+        void requestRegexChatReload({ invalidateDisplay: true });
     });
 
     await refreshRegexEditorUi();
@@ -3321,6 +3327,7 @@ export async function init() {
     }));
 
     eventSource.on(event_types.MAIN_API_CHANGED, onMainApiChanged);
+    eventSource.on(event_types.CHAT_CHANGED, () => { displayedRuleSignature = getDisplayRuleSignature(); });
     eventSource.on(event_types.CHAT_CHANGED, checkCharEmbeddedRegexScripts);
     eventSource.on(event_types.CHARACTER_DELETED, purgeEmbeddedRegexScripts);
     eventSource.on(event_types.PRESET_RENAMED_BEFORE, onPresetRenamed);

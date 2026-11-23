@@ -16,6 +16,7 @@
     ],
     "moduleNameMapper": {
         "^(.*/)?public/lib\\.js$": "<rootDir>/util/lib-stub.js",
+        "^\\.\\./\\.\\./lib\\.js$": "<rootDir>/util/lib-stub.js",
         "^\\.{1,2}/lib\\.core\\.bundle\\.js$": "<rootDir>/util/lib-stub.js",
         "^\\.{1,2}/lib\\.optional\\.bundle\\.js$": "<rootDir>/util/lib-stub.js",
         "^/script\\.js$": "<rootDir>/../public/script.js",

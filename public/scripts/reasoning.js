@@ -16,6 +16,7 @@ import { enumTypes, SlashCommandEnumValue } from './slash-commands/SlashCommandE
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
 import { textgen_types, textgenerationwebui_settings } from './textgen-settings.js';
 import { applyStreamFadeIn } from './util/stream-fadein.js';
+import { patchMessageContent, setMessageContent } from './util/message-content.js';
 import { copyText, escapeRegex, isFalseBoolean, isTrueBoolean, setDatasetProperty, stringToRange, trimSpaces } from './utils.js';
 
 /**
@@ -336,9 +337,9 @@ export function isHiddenReasoningModel() {
  * @param {Object} [options={}] - Optional arguments
  * @param {boolean} [options.reset=false] - Whether to reset state, and not take the current mess properties (for example when swiping)
  */
-export function updateReasoningUI(messageIdOrElement, { reset = false } = {}) {
+export function updateReasoningUI(messageIdOrElement, options) {
     const handler = new ReasoningHandler();
-    handler.initHandleMessage(messageIdOrElement, { reset });
+    return handler.initHandleMessage(messageIdOrElement, options);
 }
 
 
@@ -421,7 +422,7 @@ export class ReasoningHandler {
      * @param {Object} [options={}] - Optional arguments
      * @param {boolean} [options.reset=false] - Whether to reset state of the handler, and not take the current mess properties (for example when swiping)
      */
-    initHandleMessage(messageIdOrElement, { reset = false } = {}) {
+    initHandleMessage(messageIdOrElement, { reset = false, regexContext, onlyIfChanged = false } = {}) {
         /** @type {HTMLElement} */
         const messageElement = typeof messageIdOrElement === 'number'
             ? document.querySelector(`#chat [mesid="${messageIdOrElement}"]`)
@@ -467,11 +468,12 @@ export class ReasoningHandler {
             this.endTime = null;
         }
 
-        this.updateDom(messageId);
+        const changed = this.updateDom(messageId, { regexContext, onlyIfChanged });
 
-        if (power_user.reasoning.auto_expand && this.messageReasoningDetailsDom.dataset.hasContent === 'true') {
+        if (!onlyIfChanged && power_user.reasoning.auto_expand && this.messageReasoningDetailsDom.dataset.hasContent === 'true') {
             this.messageReasoningDetailsDom.open = true;
         }
+        return changed;
     }
 
     /**
@@ -644,8 +646,15 @@ export class ReasoningHandler {
      *
      * @param {number} messageId - The ID of the message to update
      */
-    updateDom(messageId) {
+    updateDom(messageId, { regexContext, onlyIfChanged = false } = {}) {
         this.#checkDomElements(messageId);
+
+        const rawReasoning = this.reasoningDisplayText ?? this.reasoning;
+        const reasoning = trimSpaces(rawReasoning);
+        if (onlyIfChanged) {
+            const displayReasoning = messageFormatting(reasoning, '', false, false, messageId, {}, true, regexContext);
+            return patchMessageContent(this.messageReasoningContentDom, displayReasoning);
+        }
 
         // Main CSS class to show this message includes reasoning
         this.messageDom.classList.toggle('reasoning', this.state !== ReasoningState.None);
@@ -656,19 +665,12 @@ export class ReasoningHandler {
         setDatasetProperty(this.messageReasoningDetailsDom, 'type', this.type);
 
         // Update the reasoning message
-        const rawReasoning = this.reasoningDisplayText ?? this.reasoning;
-        const reasoning = trimSpaces(rawReasoning);
         // Keep whitespace-only saved reasoning editable without showing it as visible content.
         const hasStoredReasoning = Boolean(this.reasoningDisplayText || this.reasoning);
         const hasReasoningContent = Boolean(String(rawReasoning ?? '').trim());
         setDatasetProperty(this.messageReasoningDetailsDom, 'hasContent', hasReasoningContent ? 'true' : null);
-        const displayReasoning = messageFormatting(reasoning, '', false, false, messageId, {}, true);
-
-        if (power_user.stream_fade_in) {
-            applyStreamFadeIn(this.messageReasoningContentDom, displayReasoning);
-        } else {
-            this.messageReasoningContentDom.innerHTML = displayReasoning;
-        }
+        const displayReasoning = messageFormatting(reasoning, '', false, false, messageId, {}, true, regexContext);
+        setMessageContent(this.messageReasoningContentDom, displayReasoning, power_user.stream_fade_in ? applyStreamFadeIn : undefined);
 
         // Update tooltip for hidden reasoning edit
         /** @type {HTMLElement} */

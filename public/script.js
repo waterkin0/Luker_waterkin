@@ -344,6 +344,8 @@ import {
 } from './scripts/floor-state.js';
 import { initAccessibility } from './scripts/a11y.js';
 import { applyStreamFadeIn } from './scripts/util/stream-fadein.js';
+import { computeDepthsFromEnd } from './scripts/lib/chat-regex.js';
+import { patchMessageContent, setMessageContent } from './scripts/util/message-content.js';
 import { initDomHandlers } from './scripts/dom-handlers.js';
 import { SimpleMutex } from './scripts/util/SimpleMutex.js';
 import { applyCommittedSnapshotOperations, applyPatch as applyJsonPatch, compare as compareJsonPatch } from './scripts/util/fast-json-patch.js';
@@ -3524,11 +3526,13 @@ export async function showMoreMessages(messagesToLoad = null) {
     const prevHeight = chatElement.prop('scrollHeight');
     const isButtonInView = isElementInViewport($('#show_more_messages')[0]);
     const firstId = clamp(messageId - count, 0, Infinity);
+    const regexDepths = computeDepthsFromEnd(chat);
     const messageElements = chat.slice(firstId, messageId).map((message, offset) => addOneMessage(message, {
         scroll: false,
         forceId: firstId + offset,
         showSwipes: false,
         insert: false,
+        regexDepths,
     })[0]);
 
     if (messageElements.length) {
@@ -3593,9 +3597,10 @@ export async function redisplayChat({ targetChat = chat, startIndex = 0, fade = 
     const messages = targetChat.slice(startIndex);
 
     if (messages.length > 0) {
+        const regexDepths = computeDepthsFromEnd(chat);
         const newMessageElements = messages.map((message, offset) => {
             const i = startIndex + offset;
-            const messageElement = addOneMessage(message, { scroll: false, forceId: i, showSwipes: false, insert: false });
+            const messageElement = addOneMessage(message, { scroll: false, forceId: i, showSwipes: false, insert: false, regexDepths });
 
             return messageElement[0];
         });
@@ -4187,6 +4192,16 @@ export async function sendTextareaMessage() {
     }
 }
 
+function getMessageRegexDepth(messageId) {
+    const index = Number(messageId);
+    if (!Number.isInteger(index) || messageId < 0 || !chat[index] || chat[index].is_system) return undefined;
+    let depth = 0;
+    for (let i = chat.length - 1; i > index; i--) {
+        if (chat[i] && !chat[i].is_system) depth++;
+    }
+    return depth;
+}
+
 /**
  * Formats raw message text into an HTML string ready for DOM insertion.
  *
@@ -4216,9 +4231,10 @@ export async function sendTextareaMessage() {
  *   overrides. Merged on top of the default config.
  * @param {boolean} [isReasoning=false] - Whether the message is reasoning/thinking
  *   output (affects regex placement and some display rules).
+ * @param {{depth: number | undefined}} [regexContext] - Precomputed display regex depth.
  * @returns {string} Sanitized HTML string ready to assign to `innerHTML`.
  */
-export function messageFormatting(mes, ch_name, isSystem, isUser, messageId, sanitizerOverrides = {}, isReasoning = false) {
+export function messageFormatting(mes, ch_name, isSystem, isUser, messageId, sanitizerOverrides = {}, isReasoning = false, regexContext) {
     if (!mes) {
         return '';
     }
@@ -4269,9 +4285,7 @@ export function messageFormatting(mes, ch_name, isSystem, isUser, messageId, san
         }
 
         const regexPlacement = getRegexPlacement();
-        const usableMessages = chat.map((x, index) => ({ message: x, index: index })).filter(x => !x.message.is_system);
-        const indexOf = usableMessages.findIndex(x => x.index === Number(messageId));
-        const depth = messageId >= 0 && indexOf !== -1 ? (usableMessages.length - indexOf - 1) : undefined;
+        const depth = regexContext ? regexContext.depth : getMessageRegexDepth(messageId);
 
         mes = MessageFormatter.runStage(MessageFormatter.stage.BEFORE_REGEX, mes,
             { ch_name, isSystem, isUser, messageId, isReasoning },
@@ -4579,6 +4593,7 @@ function getMessageFromTemplate({
     tokenCount,
     extra,
     type,
+    regexContext,
 }) {
     const mes = messageTemplate.clone();
     mes.attr({
@@ -4594,7 +4609,7 @@ function getMessageFromTemplate({
     });
     mes.find('.avatar img').attr('src', avatarImg);
     mes.find('.ch_name .name_text').text(characterName);
-    mes.find('.mes_bias').html(bias);
+    setMessageContent(mes.find('.mes_bias')[0], bias);
     mes.find('.timestamp').text(timestamp).attr('title', `${extra?.api ? extra.api + ' - ' : ''}${extra?.model ?? ''}`);
     mes.find('.mesIDDisplay').text(`#${mesId}`);
     tokenCount && mes.find('.tokenCounterDisplay').text(`${tokenCount}t`);
@@ -4602,7 +4617,7 @@ function getMessageFromTemplate({
     timerValue && mes.find('.mes_timer').attr('title', timerTitle).text(timerValue);
     bookmarkLink && updateBookmarkDisplay(mes);
 
-    updateReasoningUI(mes);
+    updateReasoningUI(mes, { regexContext });
 
     if (power_user.timestamp_model_icon && extra?.api) {
         insertSVGIcon(mes, extra);
@@ -4631,13 +4646,28 @@ export function updateMessageBlock(messageId, message, { rerenderMessage = true 
     const hasActiveEditor = messageElement.find('.edit_textarea').length > 0;
     if (rerenderMessage && !hasActiveEditor) {
         const text = message?.extra?.display_text ?? message.mes;
-        messageElement.find('.mes_text').html(messageFormatting(text, message.name, message.is_system, message.is_user, messageId, {}, false));
+        setMessageContent(messageElement.find('.mes_text')[0], messageFormatting(text, message.name, message.is_system, message.is_user, messageId));
     }
 
     updateReasoningUI(messageElement);
 
     addCopyToCodeBlocks(messageElement);
     appendMediaToMessage(message, messageElement);
+}
+
+/** Apply display rules to a mounted floor without rebuilding the floor or its media. */
+export function reformatChatMessage(element, messageId, depth) {
+    const message = chat[messageId];
+    if (!message || element.querySelector('.edit_textarea, .reasoning_edit_textarea')) return false;
+
+    const regexContext = { depth };
+    const bodyChanged = patchMessageContent(element.querySelector('.mes_text'), getMessageTextHTML(message, { messageId, regexContext }));
+    const reasoningChanged = updateReasoningUI(element, { regexContext, onlyIfChanged: true });
+    const biasChanged = patchMessageContent(element.querySelector('.mes_bias'), messageFormatting(message.extra?.bias ?? '', '', false, false, -1));
+    if (!bodyChanged && !reasoningChanged && !biasChanged) return false;
+
+    addCopyToCodeBlocks(element);
+    return true;
 }
 
 /**
@@ -5321,6 +5351,7 @@ export function appendMediaToMessage(mes, messageElement, scrollBehavior = SCROL
 export function addCopyToCodeBlocks(messageElement) {
     const codeBlocks = $(messageElement).find('pre code');
     for (let i = 0; i < codeBlocks.length; i++) {
+        if (codeBlocks.get(i).querySelector(':scope > .code-copy')) continue;
         hljs.highlightElement(codeBlocks.get(i));
         const copyButton = document.createElement('i');
         copyButton.classList.add('fa-solid', 'fa-copy', 'code-copy', 'interactable');
@@ -5360,9 +5391,10 @@ function updateMessageItemizedPromptButton(message, { messageId = chat.indexOf(m
  * @param {ChatMessage} message
  * @param {object} options Options
  * @param {number} [options.messageId] Message ID
+ * @param {{depth: number | undefined}} [options.regexContext] Precomputed display regex depth
  * @returns {string} Formatted message HTML
  */
-function getMessageTextHTML(message, { messageId = chat.indexOf(message) }) {
+function getMessageTextHTML(message, { messageId = chat.indexOf(message), regexContext }) {
     // if mes.extra.uses_system_ui is true, set an override on the sanitizer options
     /** @type {Partial<DOMPurify.Config>} */
     const sanitizerOverrides = message.extra?.uses_system_ui ? { MESSAGE_ALLOW_SYSTEM_UI: true } : {};
@@ -5375,6 +5407,7 @@ function getMessageTextHTML(message, { messageId = chat.indexOf(message) }) {
         messageId,
         sanitizerOverrides,
         false,
+        regexContext,
     );
 }
 
@@ -5389,16 +5422,12 @@ function getMessageTextHTML(message, { messageId = chat.indexOf(message) }) {
  * @param {number} [options.forceId=null] Force the message ID
  * @param {boolean} [options.showSwipes=true] Whether to refresh the swipe buttons.
  * @param {boolean} [options.insert=true] Whether to insert the message into the DOM.
+ * @param {(number | undefined)[]} [options.regexDepths] Display regex depths for the batch.
  * @returns {JQuery<HTMLElement>} The newly added message element
  */
-export function addOneMessage(mes, { type = 'normal', insertAfter = null, scroll = true, insertBefore = null, forceId = null, showSwipes = true, insert = true } = {}) {
-    let messageText = mes.mes;
+export function addOneMessage(mes, { type = 'normal', insertAfter = null, scroll = true, insertBefore = null, forceId = null, showSwipes = true, insert = true, regexDepths } = {}) {
     const momentDate = timestampToMoment(mes.send_date);
     const timestamp = momentDate.isValid() ? momentDate.format('LL LT') : '';
-
-    if (mes?.extra?.display_text) {
-        messageText = mes.extra.display_text;
-    }
 
     // Forbidden black magic
     // This allows to use "continue" on user messages
@@ -5448,18 +5477,9 @@ export function addOneMessage(mes, { type = 'normal', insertAfter = null, scroll
         avatarImg = mes.force_avatar;
     }
 
-    // if mes.extra.uses_system_ui is true, set an override on the sanitizer options
-    const sanitizerOverrides = mes.extra?.uses_system_ui ? { MESSAGE_ALLOW_SYSTEM_UI: true } : {};
-
-    messageText = messageFormatting(
-        messageText,
-        mes.name,
-        isSystem,
-        mes.is_user,
-        chat.indexOf(mes),
-        sanitizerOverrides,
-        false,
-    );
+    const formatId = chat[messageId] === mes ? messageId : chat.indexOf(mes);
+    const regexContext = regexDepths ? { depth: regexDepths[formatId] } : undefined;
+    const messageText = getMessageTextHTML(mes, { messageId: formatId, regexContext });
     const bias = messageFormatting(mes.extra?.bias ?? '', '', false, false, -1, {}, false);
     let bookmarkLink = mes?.extra?.bookmark_link ?? '';
 
@@ -5478,6 +5498,7 @@ export function addOneMessage(mes, { type = 'normal', insertAfter = null, scroll
         extra: mes.extra,
         tokenCount: mes.extra?.token_count ?? 0,
         type: mes.extra?.type ?? '',
+        regexContext: regexDepths ? { depth: regexDepths[messageId] } : undefined,
         ...formatGenerationTimer(mes.gen_started, mes.gen_finished, mes.extra?.token_count, mes.extra?.reasoning_duration, mes.extra?.time_to_first_token),
     };
 
@@ -5521,9 +5542,11 @@ export function addOneMessage(mes, { type = 'normal', insertAfter = null, scroll
 
     if (type === 'swipe') {
         newMessage.attr('swipeid', params.swipeId);
-        newMessage.find('.mes_text').html(messageText).attr('title', title);
+        const messageContent = newMessage.find('.mes_text');
+        setMessageContent(messageContent[0], messageText);
+        messageContent.attr('title', title);
         newMessage.find('.timestamp').text(timestamp).attr('title', `${params.extra.api} - ${params.extra.model}`);
-        updateReasoningUI(newMessage);
+        updateReasoningUI(newMessage, { regexContext: params.regexContext });
         appendMediaToMessage(mes, newMessage, scroll ? SCROLL_BEHAVIOR.ADJUST : SCROLL_BEHAVIOR.NONE);
         if (power_user.timestamp_model_icon && params.extra?.api) {
             insertSVGIcon(newMessage, params.extra);
@@ -5537,7 +5560,7 @@ export function addOneMessage(mes, { type = 'normal', insertAfter = null, scroll
             newMessage.find('.tokenCounterDisplay').empty();
         }
     } else {
-        newMessage.find('.mes_text').append(messageText);
+        setMessageContent(newMessage.find('.mes_text')[0], messageText);
         appendMediaToMessage(mes, newMessage, scroll ? SCROLL_BEHAVIOR.ADJUST : SCROLL_BEHAVIOR.NONE);
     }
 
@@ -5654,7 +5677,7 @@ export function updateMessageElement(mes, { messageId = chat.length - 1, message
 
     if (mes.extra?.bias !== '') {
         const bias = messageFormatting(mes.extra?.bias, '', false, false, -1, {}, false);
-        messageElement.find('.mes_bias').html(bias);
+        setMessageContent(messageElement.find('.mes_bias')[0], bias);
     }
 
     updateReasoningUI(messageElement);
@@ -5679,7 +5702,7 @@ export function updateMessageElement(mes, { messageId = chat.length - 1, message
     });
 
     appendMediaToMessage(mes, messageElement, adjustMediaScroll);
-    messageElement.find('.mes_text').html(messageHTML);
+    setMessageContent(messageElement.find('.mes_text')[0], messageHTML);
     addCopyToCodeBlocks(messageElement);
 
     // Set the swipes counter for all non-user messages.
@@ -6859,11 +6882,7 @@ class StreamingProcessor {
                 false,
             );
             if (this.messageTextDom instanceof HTMLElement) {
-                if (power_user.stream_fade_in) {
-                    applyStreamFadeIn(this.messageTextDom, formattedText);
-                } else {
-                    this.messageTextDom.innerHTML = formattedText;
-                }
+                setMessageContent(this.messageTextDom, formattedText, power_user.stream_fade_in ? applyStreamFadeIn : undefined);
             }
 
             const timePassed = formatGenerationTimer(this.timeStarted, currentTime, currentTokenCount, this.reasoningHandler.getDuration(), this.timeToFirstToken);
@@ -16545,23 +16564,12 @@ function renderEditedMessage(messageId, { messageElement = null, bias = undefine
     messageBlock.find('.mes_buttons').css('display', '');
     const messageName = message.name || (message.is_user ? name1 : name2);
     const text = message?.extra?.display_text ?? message.mes;
-    messageBlock.find('.mes_text')
-        .empty()
-        .append(messageFormatting(
-            text,
-            messageName,
-            message.is_system,
-            message.is_user,
-            messageId,
-            {},
-            false,
-        ));
+    setMessageContent(messageBlock.find('.mes_text')[0], messageFormatting(text, messageName, message.is_system, message.is_user, messageId));
 
     updateReasoningUI(resolvedMessageElement);
 
     if (updateBias) {
-        messageBlock.find('.mes_bias').empty();
-        messageBlock.find('.mes_bias').append(messageFormatting(bias, '', false, false, -1, {}, false));
+        setMessageContent(messageBlock.find('.mes_bias')[0], messageFormatting(bias, '', false, false, -1));
     }
 
     appendMediaToMessage(message, resolvedMessageElement);
