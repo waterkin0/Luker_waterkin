@@ -88,6 +88,10 @@ export class ChatRepo {
         });
     }
 
+    createRowChatBackupWriter(handle, charDir, name, options) {
+        return this._engine.createRowChatBackupWriter(this._key(handle, charDir, name, options));
+    }
+
     async append(handle, charDir, name, newMessages, expectedIntegrity, { isGroup = false, groupId } = {}) {
         assertWritable();
         const key = this._key(handle, charDir, name, { isGroup, groupId });

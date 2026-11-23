@@ -3,6 +3,35 @@ import { chatHeaderWithIntegrity, chatLocation, parseChatDocument, parseChatJson
 const where = 'handle=? AND char_dir=? AND name=? AND is_group=? AND group_id=?';
 const columns = 'handle, char_dir, name, is_group, group_id';
 
+export function chatKeyToParams(key) {
+    // Group chats use the same value for name and group ID. Fill either
+    // from the other for callers that supply only one of them.
+    const isGroup = !!key.isGroup;
+    const groupId = String(key.groupId ?? '');
+    const name = String(key.name ?? '');
+    return {
+        handle: key.handle,
+        char_dir: key.charDir ?? '',
+        name: isGroup ? name || groupId : name,
+        is_group: isGroup ? 1 : 0,
+        group_id: isGroup ? groupId || name : groupId,
+    };
+}
+
+export function readChatBackupSnapshot(db, key) {
+    const params = Object.values(chatKeyToParams(key));
+    const row = db.prepare(`SELECT doc, integrity FROM chats WHERE ${where} AND message_storage=1`).get(...params);
+    if (!row) return null;
+    const { header } = parseChatDocument(row.doc, key);
+    const metadata = header.chat_metadata;
+    header.chat_metadata = metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? metadata : {};
+    if (row.integrity) header.chat_metadata.integrity = row.integrity;
+    return {
+        header,
+        messages: db.prepare(`SELECT doc FROM chat_messages WHERE ${where} ORDER BY position`).iterate(...params),
+    };
+}
+
 export function prepareChatMessages(db) {
     const latest = db.prepare(`SELECT position FROM chat_messages WHERE ${where} ORDER BY position DESC LIMIT 1`);
     const one = db.prepare(`SELECT doc FROM chat_messages WHERE ${where} AND position=?`);
@@ -52,7 +81,6 @@ export function prepareChatMessages(db) {
                     return result && parseChatJson(result.doc, chatLocation(key));
                 },
                 readBody: () => readBody(params, key),
-                messageDocuments: () => all.iterate(...params),
                 hasGeneration: id => !!hasGeneration.get(...params, id),
                 write(record, { append, replaceFrom, messages = [], updates = [] }) {
                     let bytes = row.message_bytes;

@@ -3,7 +3,7 @@ import { assertSafeRepoNameShape } from '../name-validation.js';
 import { normalizeLookupText } from '../../util.js';
 import { chatHeaderWithIntegrity, chatLocation, parseChatDocument, parseChatJson } from './chat-record.js';
 import { registerSqlChatMove } from './chat-move.js';
-import { prepareChatMessages } from './sqlite-chat-messages.js';
+import { chatKeyToParams, prepareChatMessages } from './sqlite-chat-messages.js';
 import { toSqlJsonPath } from './json-field-path.js';
 
 export class SqliteTransaction {
@@ -47,25 +47,6 @@ export class SqliteTransaction {
         await this.putResource(key, record);
         return { updated: true };
     }
-}
-
-function chatKeyToParams(key) {
-    // Group-chat parity with FsTransaction: the FS handler resolves group chat paths via
-    // `groupId ?? name`, so callers may pass only one of the two. Mirror that here by
-    // back-filling each from the other before binding to SQL — otherwise stored rows
-    // (which always have both populated) won't match a later lookup that drops one side.
-    const isGroup = !!key.isGroup;
-    const groupIdRaw = key.groupId != null ? String(key.groupId) : '';
-    const nameRaw = key.name != null ? String(key.name) : '';
-    const groupId = isGroup ? (groupIdRaw || nameRaw) : groupIdRaw;
-    const name = isGroup ? (nameRaw || groupIdRaw) : nameRaw;
-    return {
-        handle: key.handle,
-        char_dir: key.charDir ?? '',
-        name,
-        is_group: isGroup ? 1 : 0,
-        group_id: groupId,
-    };
 }
 
 export function registerChatHandler(tx) {

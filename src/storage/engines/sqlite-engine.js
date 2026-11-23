@@ -2,11 +2,12 @@ import path from 'node:path';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import os from 'node:os';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import { SqliteTransaction } from './sqlite-engine-transaction.js';
 import { CURRENT_SCHEMA_VERSION, initSchema } from './sqlite-schema.js';
+import { acquireReader } from '../../sync/in-progress-gate.js';
 
 export class SqliteEngine {
     constructor({ directoriesByHandle }) {
@@ -23,6 +24,9 @@ export class SqliteEngine {
         // is synchronous per-call but `withTransaction` accepts async work,
         // which the language alone can't serialize.
         this._txTail = new Map();
+        this._activeChatBackups = new Map();
+        this._chatBackupBlocks = new Map();
+        this._chatBackupRevisions = new Map();
     }
 
     _dbFor(handle) {
@@ -92,6 +96,64 @@ export class SqliteEngine {
         });
     }
 
+    createRowChatBackupWriter(key) {
+        const { handle } = key;
+        const revision = this._chatBackupRevisions.get(handle);
+        if (this._chatBackupBlocks.has(handle)) return async () => false;
+        return file => this._writeRowChatBackup(key, file, revision);
+    }
+
+    async _writeRowChatBackup(key, file, revision) {
+        const { handle } = key;
+        const root = this._directoriesByHandle(handle).root;
+        const release = await acquireReader(root);
+        const temporaryFile = `${file}.${randomUUID()}.tmp`;
+        try {
+            if (this._chatBackupBlocks.has(handle) || this._chatBackupRevisions.get(handle) !== revision) return false;
+            const worker = new Worker(new URL('./sqlite-chat-backup-worker.js', import.meta.url), {
+                workerData: { databasePath: path.join(root, 'luker-storage.sqlite'), key, file, temporaryFile },
+                execArgv: [],
+            });
+            const done = new Promise((resolve, reject) => {
+                let exported;
+                let failure;
+                worker.once('message', result => { exported = result.exported; });
+                worker.once('error', error => { failure = error; });
+                worker.once('exit', code => {
+                    if (code === 0 && typeof exported === 'boolean') resolve(exported);
+                    else reject(failure ?? new Error(`SQLite chat backup worker exited with code ${code}`));
+                });
+            });
+            const active = this._activeChatBackups.get(handle) ?? new Set();
+            this._activeChatBackups.set(handle, active);
+            active.add(done);
+            try {
+                return await done;
+            } finally {
+                active.delete(done);
+                if (active.size === 0) this._activeChatBackups.delete(handle);
+            }
+        } catch (err) {
+            await fsPromises.rm(temporaryFile, { force: true }).catch(() => {});
+            throw err;
+        } finally {
+            release();
+        }
+    }
+
+    async _withoutChatBackups(handle, fn) {
+        this._chatBackupRevisions.set(handle, (this._chatBackupRevisions.get(handle) ?? 0) + 1);
+        this._chatBackupBlocks.set(handle, (this._chatBackupBlocks.get(handle) ?? 0) + 1);
+        try {
+            await Promise.allSettled(this._activeChatBackups.get(handle) ?? []);
+            return await fn();
+        } finally {
+            const count = this._chatBackupBlocks.get(handle) - 1;
+            if (count === 0) this._chatBackupBlocks.delete(handle);
+            else this._chatBackupBlocks.set(handle, count);
+        }
+    }
+
     /**
      * No-op for "engine row removal" per design spec §4.1 / §5.3 — every byte
      * of a sqlite user's data lives in `dirs.root/luker-storage.sqlite`, and
@@ -107,12 +169,7 @@ export class SqliteEngine {
      * @param {string} handle
      */
     async deleteUser(handle) {
-        const existing = this._dbs.get(handle);
-        if (existing) {
-            try { existing.close(); } catch { /* db may already be closed */ }
-            this._dbs.delete(handle);
-            this._txTail.delete(handle);
-        }
+        await this._withoutChatBackups(handle, () => this.closeHandle(handle));
     }
 
     /**
@@ -152,6 +209,10 @@ export class SqliteEngine {
      * @param {import('node:stream').Readable} stream
      */
     async restoreUser(handle, stream) {
+        await this._withoutChatBackups(handle, () => this._restoreUser(handle, stream));
+    }
+
+    async _restoreUser(handle, stream) {
         const existing = this._dbs.get(handle);
         if (existing) {
             try { existing.close(); } catch { /* best-effort */ }

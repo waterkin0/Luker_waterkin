@@ -47,6 +47,37 @@ describe('SqliteEngine chat handler', () => {
         expect(got).toBeNull();
     });
 
+    test('backup failure removes temporary output and leaves the chat and existing files intact', async () => {
+        await engine.withTransaction(handle, tx => tx.putResource(chatKey(), {
+            header: { chat_metadata: {} }, body: [{ mes: 'hello' }], integrity: 'v1',
+            updatedAt: 1, createdAt: 1,
+        }));
+        const output = path.join(tmpDir, 'backups');
+        const destination = path.join(output, 'blocked.jsonl');
+        fs.mkdirSync(destination, { recursive: true });
+        fs.writeFileSync(path.join(output, 'previous.jsonl'), 'previous backup');
+        const write = engine.createRowChatBackupWriter(chatKey());
+
+        await expect(write(destination)).rejects.toThrow();
+        expect(fs.readdirSync(output).sort()).toEqual(['blocked.jsonl', 'previous.jsonl']);
+        expect(fs.readFileSync(path.join(output, 'previous.jsonl'), 'utf8')).toBe('previous backup');
+        const got = await engine.withTransaction(handle, tx => tx.getResource(chatKey()));
+        expect(got.body).toEqual([{ mes: 'hello' }]);
+    });
+
+    test('invalidates queued backups before dropping a user connection', async () => {
+        await engine.withTransaction(handle, tx => tx.putResource(chatKey(), {
+            header: { chat_metadata: {} }, body: [{ mes: 'hello' }], integrity: 'v1',
+            updatedAt: 1, createdAt: 1,
+        }));
+        const write = engine.createRowChatBackupWriter(chatKey());
+        await engine.deleteUser(handle);
+
+        const file = path.join(tmpDir, 'queued.jsonl');
+        await expect(write(file)).resolves.toBe(false);
+        expect(fs.existsSync(file)).toBe(false);
+    });
+
     test('put overwrites existing and preserves created_at', async () => {
         await engine.withTransaction(handle, async (tx) => {
             tx.putResource(chatKey(), {

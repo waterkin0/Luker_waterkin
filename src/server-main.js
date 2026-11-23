@@ -162,6 +162,7 @@ import { startSyncService } from './sync/sync-service.js';
 import { router as storageHealthRouter } from './endpoints/storage-health.js';
 import { createRendererCaptureRouter } from './endpoints/renderer-capture.js';
 import { init as statsInit, onExit as statsOnExit } from './endpoints/stats.js';
+import { flushRowChatBackups } from './endpoints/chats.js';
 import { checkForNewContent } from './endpoints/content-manager.js';
 import { init as settingsInit } from './endpoints/settings.js';
 import { ServerStartup, setupPrivateEndpoints } from './server-startup.js';
@@ -733,6 +734,7 @@ async function preSetupTasks() {
         if (isExiting) return;
         isExiting = true;
         await statsOnExit();
+        await flushRowChatBackups();
         if (typeof cleanupPlugins === 'function') {
             await cleanupPlugins();
         }

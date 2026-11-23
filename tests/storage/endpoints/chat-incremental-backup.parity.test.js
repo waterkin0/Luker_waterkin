@@ -17,11 +17,13 @@
 // beforeEach via the dedicated test-only export.
 
 import fs from 'node:fs';
+import path from 'node:path';
 import request from 'supertest';
 
 import { ENDPOINT_HARNESSES, makeEndpointHarness } from '../harness/endpoint-harness.js';
-import { router as chatsRouter, _resetChatBackupThrottlesForTests } from '../../../src/endpoints/chats.js';
+import { router as chatsRouter, flushRowChatBackups, _resetChatBackupThrottlesForTests } from '../../../src/endpoints/chats.js';
 import { getChatRepo } from '../../../src/storage/index.js';
+import { acquireWriter } from '../../../src/sync/in-progress-gate.js';
 
 const HEADER = { user_name: 'tester', character_name: 'Alice', chat_metadata: {} };
 const MESSAGES = [
@@ -29,7 +31,8 @@ const MESSAGES = [
     { name: 'Alice', is_user: false, mes: 'hello' },
 ];
 
-function listBackupFiles(harness, prefix) {
+async function listBackupFiles(harness, prefix) {
+    await flushRowChatBackups();
     const dir = harness.dirs.backups;
     if (!fs.existsSync(dir)) return [];
     return fs.readdirSync(dir).filter(n => n.startsWith(`chat_${prefix.toLowerCase()}_`) && n.endsWith('.jsonl'));
@@ -53,6 +56,7 @@ describe.each(ENDPOINT_HARNESSES)('chat incremental backup on $name', ({ mode })
     });
 
     afterEach(async () => {
+        await flushRowChatBackups();
         _resetChatBackupThrottlesForTests();
         if (harness) await harness.cleanup();
     });
@@ -68,8 +72,44 @@ describe.each(ENDPOINT_HARNESSES)('chat incremental backup on $name', ({ mode })
                 messages: [{ name: 'Alice', mes: 'a fresh reply' }],
             });
         expect(res.status).toBe(200);
-        expect(listBackupFiles(harness, 'alice').length).toBeGreaterThan(0);
+        expect((await listBackupFiles(harness, 'alice')).length).toBeGreaterThan(0);
     });
+
+    if (mode === 'sqlite') {
+        test('commits a chat write while its backup waits and exports the latest committed revision', async () => {
+            const release = await acquireWriter(harness.dirs.root);
+            let latest;
+            try {
+                // The harness only mounts the chats router. Holding this gate
+                // stops the backup reader without delaying the request itself.
+                for (const mes of ['first edit', 'second edit']) {
+                    const res = await request(harness.server)
+                        .post('/api/chats/patch')
+                        .send({
+                            avatar_url: 'Alice.png',
+                            file_name: 'c1',
+                            operations: [{ op: 'replace', path: '/0/mes', value: mes }],
+                        })
+                        .timeout({ deadline: 5_000 });
+                    expect(res.status).toBe(200);
+                    latest = res.body.integrity;
+                }
+                expect(fs.readdirSync(harness.dirs.backups)).toEqual([]);
+            } finally {
+                release();
+            }
+
+            const files = await listBackupFiles(harness, 'alice');
+            expect(files.length).toBeGreaterThan(0);
+            for (const file of files) {
+                const [header, first, second] = fs.readFileSync(path.join(harness.dirs.backups, file), 'utf8')
+                    .split('\n').map(line => JSON.parse(line));
+                expect(header.chat_metadata.integrity).toBe(latest);
+                expect(first.mes).toBe('second edit');
+                expect(second.mes).toBe('hello');
+            }
+        });
+    }
 
     test('REGRESSION: solo /patch triggers chat backup', async () => {
         const fetched = await getChatRepo().get(harness.handle, 'Alice', 'c1');
@@ -82,7 +122,7 @@ describe.each(ENDPOINT_HARNESSES)('chat incremental backup on $name', ({ mode })
                 operations: [{ op: 'replace', path: '/0/mes', value: 'edited via patch' }],
             });
         expect(res.status).toBe(200);
-        expect(listBackupFiles(harness, 'alice').length).toBeGreaterThan(0);
+        expect((await listBackupFiles(harness, 'alice')).length).toBeGreaterThan(0);
     });
 
     test('REGRESSION: solo /meta/patch triggers chat backup', async () => {
@@ -96,7 +136,7 @@ describe.each(ENDPOINT_HARNESSES)('chat incremental backup on $name', ({ mode })
                 operations: [{ op: 'add', path: '/theme', value: 'noir' }],
             });
         expect(res.status).toBe(200);
-        expect(listBackupFiles(harness, 'alice').length).toBeGreaterThan(0);
+        expect((await listBackupFiles(harness, 'alice')).length).toBeGreaterThan(0);
     });
 
     test('REGRESSION: solo /state/patch triggers chat backup', async () => {
@@ -109,7 +149,7 @@ describe.each(ENDPOINT_HARNESSES)('chat incremental backup on $name', ({ mode })
                 operations: [{ op: 'add', path: '/k', value: 'v' }],
             });
         expect(res.status).toBe(200);
-        expect(listBackupFiles(harness, 'alice').length).toBeGreaterThan(0);
+        expect((await listBackupFiles(harness, 'alice')).length).toBeGreaterThan(0);
     });
 
     test('REGRESSION: group /append triggers chat backup', async () => {
@@ -120,7 +160,7 @@ describe.each(ENDPOINT_HARNESSES)('chat incremental backup on $name', ({ mode })
             .post('/api/chats/group/append')
             .send({ id: gid, messages: [{ name: 'Bot', mes: 'group reply' }] });
         expect(res.status).toBe(200);
-        expect(listBackupFiles(harness, 'gappend').length).toBeGreaterThan(0);
+        expect((await listBackupFiles(harness, 'gappend')).length).toBeGreaterThan(0);
     });
 
     test('REGRESSION: group /patch triggers chat backup', async () => {
@@ -136,7 +176,7 @@ describe.each(ENDPOINT_HARNESSES)('chat incremental backup on $name', ({ mode })
                 operations: [{ op: 'replace', path: '/body/0/mes', value: 'group edit' }],
             });
         expect(res.status).toBe(200);
-        expect(listBackupFiles(harness, 'gpatch').length).toBeGreaterThan(0);
+        expect((await listBackupFiles(harness, 'gpatch')).length).toBeGreaterThan(0);
     });
 
     test('REGRESSION: group /meta/patch triggers chat backup', async () => {
@@ -152,7 +192,7 @@ describe.each(ENDPOINT_HARNESSES)('chat incremental backup on $name', ({ mode })
                 operations: [{ op: 'add', path: '/theme', value: 'sunset' }],
             });
         expect(res.status).toBe(200);
-        expect(listBackupFiles(harness, 'gmeta').length).toBeGreaterThan(0);
+        expect((await listBackupFiles(harness, 'gmeta')).length).toBeGreaterThan(0);
     });
 
     test('REGRESSION: group /state/patch triggers chat backup', async () => {
@@ -168,6 +208,6 @@ describe.each(ENDPOINT_HARNESSES)('chat incremental backup on $name', ({ mode })
                 operations: [{ op: 'add', path: '/k', value: 'v' }],
             });
         expect(res.status).toBe(200);
-        expect(listBackupFiles(harness, 'gstate').length).toBeGreaterThan(0);
+        expect((await listBackupFiles(harness, 'gstate')).length).toBeGreaterThan(0);
     });
 });

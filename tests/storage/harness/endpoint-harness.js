@@ -329,9 +329,9 @@ export async function makeEndpointHarness({ mode, mount, profile, extraHandles, 
             const settled = await Promise.allSettled([closure, readiness]);
             for (const result of settled) if (result.status === 'rejected') failures.push(result.reason);
             await drainActive();
-            // Cancel any deferred trailing backupChat() throttle timers before
-            // tearing down storage and removing dataRoot.
-            _resetChatBackupThrottlesForTests();
+            // Cancel deferred timers and wait for any active SQLite exporter
+            // before removing this fixture's database and backup directory.
+            await _resetChatBackupThrottlesForTests();
             const failure = workFailure();
             if (failure && !failures.includes(failure)) failures.push(failure);
             if (engine) {
