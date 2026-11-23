@@ -1,4 +1,4 @@
-import { renderPresetHelpButton } from '../preset-help.js';
+import { importPresetExample, openPresetDerivation, PRESET_EXAMPLES } from '../../lens-shared/preset-examples.js';
 
 export function createSearchToolsSettingsUi(deps) {
     const {
@@ -131,8 +131,12 @@ export function createSearchToolsSettingsUi(deps) {
         <input id="search_tools_default_visit_max_chars" class="text_pole" type="number" min="0" max="50000" step="100" />
         <label for="search_tools_agent_api_preset_name">${escapeHtml(i18n('Agent API preset (Connection profile)'))}</label>
         <select id="search_tools_agent_api_preset_name" class="text_pole"></select>
-        <label for="search_tools_agent_preset_name">${escapeHtml(i18n('Agent preset (params + prompt)'))}${renderPresetHelpButton({ kind: 'agent' })}</label>
+        <label for="search_tools_agent_preset_name">${escapeHtml(i18n('Agent preset (params + prompt)'))}</label>
         <select id="search_tools_agent_preset_name" class="text_pole"></select>
+        <div class="flex-container" style="margin-top: 6px;">
+            <div class="menu_button menu_button_small" id="search_tools_import_preset_example">${escapeHtml(i18n('Import example'))}</div>
+            <div class="menu_button menu_button_small" id="search_tools_derive_preset">${escapeHtml(i18n('Derive from an existing preset'))}</div>
+        </div>
         <label class="checkbox_label">
             <input id="search_tools_include_world_info_with_preset" type="checkbox" />
             ${escapeHtml(i18n('Include world info'))}
@@ -171,6 +175,16 @@ export function createSearchToolsSettingsUi(deps) {
         <div class="flex-container" style="margin-top: 8px;">
             <div id="search_tools_manage_entries" class="menu_button menu_button_small">${escapeHtml(i18n('Manage stored search entries'))}</div>
         </div>
+        <hr />
+        <label class="checkbox_label">
+            <input id="search_tools_dock_auto_open" type="checkbox" />
+            ${escapeHtml(i18n('Open automatically on run'))}
+        </label>
+        <label for="search_tools_dock_default_size">${escapeHtml(i18n('Run panel default size'))}</label>
+        <select id="search_tools_dock_default_size" class="text_pole">
+            <option value="small">${escapeHtml(i18n('Small window'))}</option>
+            <option value="large">${escapeHtml(i18n('Large window'))}</option>
+        </select>
         <div class="flex-container" style="margin-top: 8px;">
             <div id="search_tools_show_run_panel" class="menu_button menu_button_small">${escapeHtml(i18n('Show search run panel'))}</div>
         </div>
@@ -502,16 +516,46 @@ export function createSearchToolsSettingsUi(deps) {
         await popup.show();
     }
 
+    let unsubscribeDockPrefs = null;
+
+    function teardownDockPrefsSubscription() {
+        if (unsubscribeDockPrefs) {
+            unsubscribeDockPrefs();
+            unsubscribeDockPrefs = null;
+        }
+    }
+
+    function syncDockPrefControls(root, prefs) {
+        if (!root?.length) return;
+        const p = prefs || getContext()?.runPanel?.getRunDockPrefs?.() || { autoOpen: true, defaultSize: 'small' };
+        root.find('#search_tools_dock_auto_open').prop('checked', p.autoOpen !== false);
+        root.find('#search_tools_dock_default_size').val(p.defaultSize === 'large' ? 'large' : 'small');
+    }
+
     function bindSettingsUi() {
         const root = jQuery(`#${UI_BLOCK_ID}`);
         if (!root.length) {
+            teardownDockPrefsSubscription();
             return;
         }
 
         const context = getContext();
         const settings = getSettings();
+        syncDockPrefControls(root);
+        teardownDockPrefsSubscription();
+        unsubscribeDockPrefs = context?.runPanel?.subscribeRunDockPrefs?.((next) => {
+            const liveRoot = jQuery(`#${UI_BLOCK_ID}`);
+            if (!liveRoot.length) {
+                teardownDockPrefsSubscription();
+                return;
+            }
+            syncDockPrefControls(liveRoot, next);
+        }) || null;
         root.find('#search_tools_agent_api_preset_name').html(getConnectionProfileOptions(settings.agentApiPresetName));
-        root.find('#search_tools_agent_preset_name').html(getOpenAIPresetOptions(context, settings.agentPresetName));
+        const presetSelect = root.find('#search_tools_agent_preset_name');
+        presetSelect.html(getOpenAIPresetOptions(context, settings.agentPresetName));
+        const presetInstalled = presetSelect.length > 0 && [...presetSelect[0].options].some(option => option.value === 'plugin-only');
+        root.find('#search_tools_import_preset_example').text(presetInstalled ? i18n('Re-import example') : i18n('Import example'));
         refreshProviderSettingsUi(root, settings);
         root.find('#search_tools_enabled').prop('checked', Boolean(settings.enabled));
         root.find('#search_tools_pre_request_enabled').prop('checked', Boolean(settings.preRequestEnabled));
@@ -527,7 +571,7 @@ export function createSearchToolsSettingsUi(deps) {
         root.find('#search_tools_lorebook_role').val(String(settings.lorebookRole));
         root.find('#search_tools_lorebook_entry_order').val(String(settings.lorebookEntryOrder));
         updateLorebookPositionVisibility(root);
-        root.find('#search_tools_agent_system_prompt').val(String(settings.agentSystemPrompt || DEFAULT_SETTINGS.agentSystemPrompt));
+        root.find('#search_tools_agent_system_prompt').val(String(settings.agentSystemPrompt ?? ''));
 
         root.off('.searchTools');
         root.on('input.searchTools', '#search_tools_enabled', function () {
@@ -583,6 +627,26 @@ export function createSearchToolsSettingsUi(deps) {
             }
             saveSettingsDebounced();
         });
+        root.on('click.searchTools', '#search_tools_import_preset_example', async () => {
+            try {
+                const ok = await importPresetExample(PRESET_EXAMPLES.pluginOnly);
+                if (!ok) return;
+                settings.agentPresetName = PRESET_EXAMPLES.pluginOnly;
+                saveSettingsDebounced();
+                presetSelect.html(getOpenAIPresetOptions(context, settings.agentPresetName));
+                presetSelect.val(settings.agentPresetName);
+                root.find('#search_tools_import_preset_example').text(i18n('Re-import example'));
+            } catch (err) {
+                if (typeof toastr !== 'undefined') toastr.error(String(err?.message || err));
+            }
+        });
+        root.on('click.searchTools', '#search_tools_derive_preset', async () => {
+            try {
+                await openPresetDerivation('jailbreak-only');
+            } catch (err) {
+                if (typeof toastr !== 'undefined') toastr.error(String(err?.message || err));
+            }
+        });
         root.on('change.searchTools', '#search_tools_agent_api_preset_name', function () {
             settings.agentApiPresetName = normalizeWhitespace(jQuery(this).val());
             jQuery(this).val(settings.agentApiPresetName);
@@ -628,7 +692,7 @@ export function createSearchToolsSettingsUi(deps) {
             saveSettingsDebounced();
         });
         root.on('change.searchTools input.searchTools', '#search_tools_agent_system_prompt', function () {
-            settings.agentSystemPrompt = String(jQuery(this).val() || '').trim() || DEFAULT_SETTINGS.agentSystemPrompt;
+            settings.agentSystemPrompt = String(jQuery(this).val() ?? '');
             saveSettingsDebounced();
         });
         root.on('click.searchTools', '#search_tools_reset_agent_prompt', function () {
@@ -644,6 +708,13 @@ export function createSearchToolsSettingsUi(deps) {
         });
         root.on('click.searchTools', '#search_tools_manage_entries', function () {
             void openManageEntriesDialog();
+        });
+        root.on('input.searchTools', '#search_tools_dock_auto_open', function () {
+            getContext()?.runPanel?.setRunDockPrefs?.({ autoOpen: Boolean(jQuery(this).prop('checked')) });
+        });
+        root.on('change.searchTools', '#search_tools_dock_default_size', function () {
+            const val = String(jQuery(this).val()) === 'large' ? 'large' : 'small';
+            getContext()?.runPanel?.setRunDockPrefs?.({ defaultSize: val });
         });
         root.on('click.searchTools', '#search_tools_show_run_panel', function () {
             showRunPanel();
@@ -665,8 +736,17 @@ export function createSearchToolsSettingsUi(deps) {
         void refreshUiStatusForCurrentChat();
     }
 
+    function destroy() {
+        teardownDockPrefsSubscription();
+        const root = jQuery(`#${UI_BLOCK_ID}`);
+        if (root.length) {
+            root.off('.searchTools');
+        }
+    }
+
     return {
         bindSettingsUi,
+        destroy,
         ensureUi,
         refreshUiStatusForCurrentChat,
         updateUiStatus,

@@ -135,6 +135,7 @@ export function createIteratePage(app) {
     let sessOpen = false;
     let loadError = '';
     let pendingCancelHook = null;
+    let pendingLaunch = null;
 
     async function firePendingCancelHook() {
         const hook = pendingCancelHook;
@@ -405,6 +406,15 @@ export function createIteratePage(app) {
     function paintControls() {
         clear(controlsSlot);
         const t = selectDefaultTarget();
+        const launch = pendingLaunch;
+        pendingLaunch = null;
+        if (launch && t && typeof t.applyLaunch === 'function') {
+            try {
+                t.applyLaunch(launch);
+            } catch (err) {
+                console.warn('[workbench/iterate] applyLaunch failed:', err);
+            }
+        }
         if (!t || typeof t.renderControls !== 'function' || blocked() || disabled()) {
             controlsSlot.hidden = true;
             return;
@@ -434,7 +444,7 @@ export function createIteratePage(app) {
     function paintPreview() {
         clear(previewPane);
         const t = selectDefaultTarget();
-        if (!t || typeof t.renderPreview !== 'function' || blocked() || disabled()) {
+        if (app.isCompact?.() || !t || typeof t.renderPreview !== 'function' || blocked() || disabled()) {
             previewPane.hidden = true;
             return;
         }
@@ -549,6 +559,13 @@ export function createIteratePage(app) {
             h('span', { class: 'wb-scope-note', text: blocked() ? '' : scopeNoteText(t, scope) }));
 
         paintControls();
+        if (app.isCompact?.()) {
+            globalThis.requestAnimationFrame?.(() => {
+                try {
+                    head.querySelector('.wb-ws-seg [aria-pressed="true"]')?.scrollIntoView?.({ block: 'nearest', inline: 'center' });
+                } catch { /* ignore in test DOM */ }
+            });
+        }
     }
 
     // ----- body -----------------------------------------------------------
@@ -1355,6 +1372,7 @@ export function createIteratePage(app) {
             const targets = getTargets();
             if (!ws && targets.length) ws = targets[0].id;
             const seed = typeof o.seedPrompt === 'string' ? o.seedPrompt.trim() : '';
+            pendingLaunch = o.launch && typeof o.launch === 'object' ? o.launch : null;
             const hasLaunchReset = Boolean(
                 o.onCancelWithoutApply
                 || (o.autoSend && seed)
@@ -1468,6 +1486,9 @@ export function createIteratePage(app) {
             const run = currentRun();
             if (run) { run.abort?.abort(); return true; }
             return false;
+        },
+        onLayout() {
+            paintPreview();
         },
         onCollapse() {
             return firePendingCancelHook();

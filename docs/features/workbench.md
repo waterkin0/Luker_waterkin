@@ -7,9 +7,9 @@ Workbench is Luker's unified workspace for inspecting prompts, diagnosing issues
 - Click the wand menu next to the message input box and select **Workbench**.
 - Click the corner entry pill in the bottom-right corner, which displays the current prompt token count and pending suggestion count.
 - Press `Alt+W` to open or collapse the window.
-- Click **Open in Workbench** inside **Extensions → Memory**, **Extensions → Orchestrator**, or **Extensions → Image Generation**, or select **Image iteration studio** in the wand menu.
+- Click **Open in Workbench** inside **Extensions → Memory**, **Extensions → Orchestrator**, or **Extensions → Image Generation**, or select **Image Studio** in the wand menu.
 
-Drag the title bar to move the floating window, drag the bottom-right corner to resize, or double-click the title bar to maximize.
+Workbench opens as a rounded floating window on both desktop and narrow mobile screens (`<= 640px`). Drag the title bar to move the floating window, drag the bottom-right corner (or the bottom edge on mobile) to resize, or double-click / double-tap the title bar (or click Maximize) to switch between small and large views.
 
 ## Tabs
 
@@ -39,7 +39,7 @@ A single conversational workspace for editing Luker artifacts with diff review a
 - **Preset** — edit the active Chat Completion preset's parameters and prompt entries, compare against a reference preset, adapt a preset for orchestration or tool tasks, and extract reusable skills.
 - **Character card** — edit the active character card's fields and bound world books.
 - **World book** — edit globally active world books or the books bound to the current character and chat.
-- **Image Generation** — edit illustration prompt presets, exploration prompts, archived character visual profiles, and ComfyUI API-format workflows with live node introspection and draft test generation.
+- **Image Generation** — edit illustration prompt presets, exploration prompts, archived character visual profiles, and ComfyUI API-format workflows with live node introspection, draft test generation, and sandboxed prompt simulation in **Simulation Review**.
 
 Proposed changes appear in a **Change list** with before/after diffs. Tick the changes to apply, discard them, or enable **Apply automatically** to apply edits immediately while keeping every step undoable.
 
@@ -59,7 +59,11 @@ Embeds the full Memory Lens workspace directly inside Workbench:
 - **Timeline** — chronological story view grouped by summary tiers.
 - **Data table** — tabular view with inline field editing.
 - **Memory structure** — type and field editor, starter templates, import/export, persistent injection controls, and tag filtering.
-- **Settings** — extraction cadence, LLM or RAG recall, compression, token trace, and iteration AI selection.
+- **Settings** — extraction cadence and built-in floor hiding presets, LLM or RAG recall, compression, token trace, and iteration AI selection.
+
+### Unsaved changes indicators
+
+When a workspace has unsaved edits—such as Memory Graph settings or structure, Orchestration flow drafts, or Character Archive edits—Workbench highlights the save bar inside the view, marks the sub-tab and left-rail workspace tab with an amber indicator, displays an unsaved state on the collapsed pill, and shows a non-blocking reminder with a quick jump-back button when switching tabs or collapsing the window.
 
 ### Orchestration
 
@@ -77,20 +81,22 @@ Embeds the full Orchestra Lens workspace directly inside Workbench:
 
 Embeds the Image Generation workspace directly inside Workbench:
 
-- **Image Studio** — conversational workspace for **Free image generation** and **Character reference design**, with session branching, gallery history, single-image regeneration, and staged character profile review.
-- **Character Archive** — global library of character appearance tags, outfits, and reference sheets, with a per-launch choice between **Fanwork exploration** and **OC design in studio**.
+- **Image Studio** — conversational workspace for free image generation and source image editing, with visual review, session branching, gallery history, and single-image regeneration.
+- **Character Archive** — global library of plain-text character descriptions and labeled reference images, with **AI Profile Builder** and **Refine with AI** conversational authoring alongside manual editing.
 - **Run Traces** — live and recent illustration and exploration run traces with round timelines, prompts, JSON export, and one-click AI diagnosis.
 
 ### Settings
 
-Configure one default **AI connection** and **Generation preset** shared by Q&A and all AI iteration targets, or override them individually.
+Configure one shared **AI connection** and **Generation preset** for Q&A and every AI iteration target, or set a target individually.
 
 ![Workbench Settings](/images/workbench/05-settings.png)
 
-- **Bundled `plugin-only` preset** — import Luker's bundled tool-task preset in one click when no default generation preset is picked.
+- **Shared** — the connection profile and generation preset used by targets that follow shared settings.
+- **Set individually** — settings rows for Q&A and each AI iteration target. **Follow plugin setting** uses the iteration AI configured in the plugin; **Follow shared settings** uses the shared block. The **Current source** column resolves each value through target, plugin, shared settings, and the bundled example.
+- **Example actions** — **Import example** installs the bundled `plugin-only` example, **Re-import example** overwrites an installed copy after confirmation, and **Derive from an existing preset** opens the preset workspace with the matching editing mode.
 - **Confirmation** — toggle whether AI iteration shows changes in a review list before applying.
 - **Read** — choose which local sources Q&A may access, how many surrounding chat floors to include, whether to redact secrets, and whether to preview before sending.
-- **Window** — toggle the corner entry pill, toggle the `Alt+W` shortcut, and reset window position.
+- **Window** — toggle the corner entry pill, choose **Workbench default size** (`Small window` / `Large window`), configure the shared **Run panel** auto-open toggle and **Run panel default size**, set the `Alt+W` shortcut, or reset both windows' desktop and mobile positions immediately.
 - **Suggestions** — enable or disable individual local check rules.
 - **Prompts** — inspect the system prompts used by Q&A and each AI iteration target, and toggle the workbench instruction prefix.
 

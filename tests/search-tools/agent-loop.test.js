@@ -46,19 +46,17 @@ function makeLorebookContext() {
 globalThis.Luker = { getContext: () => makeLorebookContext().context };
 
 // main.js transitively imports browser-only modules (`profile-resolver.js` ->
-// `openai.js` -> `textgen-models.js`, and `settings-ui.js` -> `preset-help.js`)
-// that touch `document` at load time. Stub those two edges so the module graph
-// loads under the node test environment.
+// `openai.js` -> `textgen-models.js`) that touch `document` at load time. Stub
+// that edge so the module graph loads under the node test environment.
 jest.unstable_mockModule('../../public/scripts/extensions/connection-manager/profile-resolver.js', () => ({
     getChatCompletionConnectionProfiles: async () => [],
-}));
-jest.unstable_mockModule('../../public/scripts/extensions/preset-help.js', () => ({
-    renderPresetHelpButton: () => '',
 }));
 
 let mod;
 beforeAll(async () => {
     mod = await import('../../public/scripts/extensions/search-tools/main.js');
+    settings.agentSystemPrompt = mod.DEFAULT_SETTINGS.agentSystemPrompt;
+    settings.promptDefaultsInitialized = true;
 });
 
 beforeEach(() => {

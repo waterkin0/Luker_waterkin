@@ -2,6 +2,73 @@
 
 This changelog covers every Luker release, from v1.0.0 to the current development version.
 
+## v2.9.0-rc.4 (2026-11-23)
+
+### Workbench
+
+- Replaced mobile bottom sheets with a draggable, resizable floating Workbench window and a draggable floating Run panel, added default small and large window size preferences, synchronized Run panel settings across panels, and made position reset take effect immediately.
+- Added example import, re-import with confirmation, and derivation actions below plugin preset selectors, and reworked Workbench Settings to show the shared AI configuration, per-target overrides, and the resolved source of each connection and preset.
+- Added Workbench-wide unsaved-changes indicators across view save bars, sub-tabs, left-rail workspace tabs, the collapsed pill, and non-blocking return reminders when switching tabs or collapsing the window.
+- Fixed the mobile Orchestration mode selector and header area failing to render and the mode menu opening outside the Workbench window.
+- Fixed Workbench AI iteration controls overlapping under the mobile keyboard or in narrow windows.
+
+### Memory Graph
+
+- Redesigned extraction cadence and built-in floor-hiding settings with quick presets, a custom configuration modal, a live animated preview, and visibility-gap warnings, updating the default extraction cadence to every 2 AI replies.
+- Removed recent-turn exclusion filtering from memory injection and recall.
+- Split the world info toggle into separate controls for extraction and LLM recall requests under their respective settings sections.
+- Fixed full graph rebuild omitting edit and delete tools for editable node types.
+- Fixed Memory Graph extraction ignoring or rejecting title changes during node edits.
+- Fixed searching for a node outside the current tab or clicking Locate in graph from non-graph Memory Graph tabs failing to switch to the Graph tab and center the node.
+- Fixed the Memory Graph topbar search box overlapping view tabs at medium desktop widths.
+- Fixed mobile Memory Graph views rendering blank, dialogs overflowing the Workbench window, and the sticky settings save bar covering settings controls.
+
+### Image generation
+
+- Simplified Character Archive profiles to a unified plain-text description and flat labeled reference images with automatic one-time migration and Danbooru character name tag lookup.
+- Added preset-scoped switches for character reference delivery modes, style references, and img2img editing with live backend compatibility conflict warnings.
+- Added a default prompt style selector alongside visible stored default prompts and per-field reset controls in Image Generation settings.
+- Added a conversational AI Character Profile Builder dialog with an explicit source selector, live draft editing and conflict handling, reference image saving on confirmation, and automatic cleanup of unsaved temporary images.
+- Focused Image Studio on free image generation and source image editing, retired the legacy character design prompt override with an export or discard migration dialog, and unified the wand menu label to Image Studio.
+- Added sandboxed illustration and character profile prompt simulation in Workbench Image Generation AI iteration with image previews, trace inspection, inline annotations, and re-run support in Simulation Review.
+- Displayed completed illustration images in the Run panel while remaining images are still generating.
+
+### Themes
+
+- Added declarative theme palette switching and the built-in Lens theme with Night, Mist, Ink, Paper, and system-following modes.
+
+### Prompt settings
+
+- Added visible stored defaults and individual reset controls to extension prompt settings.
+
+### Storage & Sync
+
+- Added an admin Backup Settings page in the Account window for editing `config.yaml` backup retention, chat auto-backup, integrity check, and full-data download settings with immediate runtime reload.
+- Fixed a failed storage backend migration leaving the Storage Backend page locked as in progress until the server restarted, and added a Reset migration state action.
+
+### Client Apps
+
+- Fixed the HarmonyOS app system bars and safe areas not following the active interface theme color or adapting system bar icon contrast.
+
+### Extension API
+
+- Added `captureTaskPromptContext` on `context` and CardApp `ctx`, and added isolated prompt-context snapshots and prepared-request inspection hooks to `generateTask` and `generateTaskStream`.
+- Added Run panel preference reading, updating, subscription, and position-reset helpers on `context.runPanel`.
+
+### Fixes
+
+- Fixed the loading screen getting stuck on iOS and iPadOS Safari.
+- Fixed generation progress notifications playing the system notification sound when Luker moves to the background.
+- Fixed settings save failures not displaying an error.
+- Fixed mid-chat message deletion, insertion, and reordering leaving subsequent floor-bound extension state out of sync.
+- Fixed broken state log recovery misidentifying the failing floor after a full-replacement patch.
+
+### New Contributors
+* @Archeb made their first contribution in https://github.com/funnycups/Luker/pull/64
+* @suyunxing made their first contribution in https://github.com/funnycups/Luker/pull/69
+
+**Full Changelog**: https://github.com/funnycups/Luker/compare/v2.9.0-rc.3...v2.9.0-rc.4
+
 ## v2.9.0-rc.3 (2026-11-21)
 
 ### Workbench

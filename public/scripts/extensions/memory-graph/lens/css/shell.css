@@ -57,8 +57,10 @@
     --ml-edge-hierarchy: rgba(160, 168, 186, 0.22);
 
     position: relative;
+    flex: 1 1 0%;
     width: 100%;
     height: 100%;
+    min-height: 0;
     overflow: hidden;
     overscroll-behavior: contain;
     display: flex;
@@ -72,7 +74,6 @@
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
     outline: none;
-    isolation: isolate;
 }
 
 .mlens[data-theme="light"],
@@ -129,10 +130,9 @@
 /* Topbar */
 .mlens .ml-topbar {
     position: relative;
-    z-index: 3;
     flex: 0 0 var(--ml-topbar-h);
     display: grid;
-    grid-template-columns: 1fr auto 1fr;
+    grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto;
     align-items: center;
     gap: 12px;
     padding: 0 10px 0 8px;
@@ -140,7 +140,10 @@
     background: var(--ml-surface);
 }
 .mlens .ml-topbar-left, .mlens .ml-topbar-right { display: flex; align-items: center; gap: 4px; min-width: 0; }
-.mlens .ml-topbar-right { justify-content: flex-end; }
+.mlens .ml-topbar-right { justify-content: flex-end; flex: none; }
+.mlens .ml-viewswitch { display: flex; justify-content: center; min-width: 0; overflow: hidden; }
+.mlens .ml-viewswitch .lw-seg { max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+.mlens .ml-viewswitch .lw-seg::-webkit-scrollbar { display: none; }
 .mlens .ml-brand { display: flex; align-items: center; gap: 8px; min-width: 0; padding-left: 4px; }
 .mlens .ml-brand-mark {
     display: grid; place-items: center;
@@ -151,7 +154,7 @@
 }
 .mlens .ml-brand-name { font-weight: 650; font-size: 14px; white-space: nowrap; }
 .mlens .ml-brand-chat {
-    color: var(--ml-text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
+    color: var(--ml-text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; max-width: 120px;
     padding-left: 10px; border-left: 1px solid var(--ml-border-strong);
 }
 .mlens .ml-brand-badge {
@@ -161,7 +164,7 @@
 
 .mlens .ml-searchbtn {
     display: flex; align-items: center; gap: 8px;
-    height: 32px; width: clamp(160px, 22vw, 280px); padding: 0 6px 0 10px;
+    height: 32px; width: clamp(160px, 16vw, 240px); padding: 0 6px 0 10px;
     border: 1px solid var(--ml-border); border-radius: var(--ml-radius);
     background: var(--ml-surface-2); color: var(--ml-text-faint);
     cursor: pointer; transition: border-color var(--ml-dur), background var(--ml-dur);
@@ -170,6 +173,26 @@
 .mlens .ml-searchbtn:hover { border-color: var(--ml-border-strong); color: var(--ml-text-muted); }
 .mlens .ml-searchbtn-text { flex: 1; text-align: left; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 
+/* Mid & narrow desktop widths (measured against .mlens container width): prevent topbar overlap. */
+.mlens:not(.is-compact)[data-width-tier="mid"] .ml-topbar,
+.mlens:not(.is-compact)[data-width-tier="narrow"] .ml-topbar { gap: 8px; }
+.mlens:not(.is-compact)[data-width-tier="mid"] .ml-viewswitch .lw-seg-btn,
+.mlens:not(.is-compact)[data-width-tier="narrow"] .ml-viewswitch .lw-seg-btn { padding: 0 9px; }
+.mlens:not(.is-compact)[data-width-tier="mid"] .ml-brand-chat,
+.mlens:not(.is-compact)[data-width-tier="mid"] .ml-sync-text,
+.mlens:not(.is-compact)[data-width-tier="mid"] .ml-searchbtn .ml-kbd-group { display: none; }
+.mlens:not(.is-compact)[data-width-tier="mid"] .ml-searchbtn { width: 150px; margin-right: 2px; }
+.mlens:not(.is-compact)[data-width-tier="narrow"] .ml-brand-name,
+.mlens:not(.is-compact)[data-width-tier="narrow"] .ml-brand-chat,
+.mlens:not(.is-compact)[data-width-tier="narrow"] .ml-sync-text,
+.mlens:not(.is-compact)[data-width-tier="narrow"] .ml-searchbtn-text,
+.mlens:not(.is-compact)[data-width-tier="narrow"] .ml-searchbtn .ml-kbd-group { display: none; }
+.mlens:not(.is-compact)[data-width-tier="narrow"] .ml-searchbtn {
+    width: 30px; height: 30px; padding: 0; margin-right: 0;
+    justify-content: center; border-color: transparent; background: transparent; color: var(--ml-text-muted);
+}
+.mlens:not(.is-compact)[data-width-tier="narrow"] .ml-searchbtn:hover { background: var(--ml-hover); color: var(--ml-text); }
+
 .mlens .ml-sync { display: inline-flex; align-items: center; gap: 6px; padding: 0 8px; color: var(--ml-text-faint); font-size: 12px; white-space: nowrap; }
 .mlens .ml-sync-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ml-accent); box-shadow: 0 0 0 3px var(--ml-accent-soft); }
 .mlens .ml-sync[data-state="syncing"] .ml-sync-dot { background: var(--ml-recalled); box-shadow: 0 0 0 3px var(--ml-recalled-soft); animation: ml-pulse 1s ease-in-out infinite; }
@@ -177,7 +200,7 @@
 @keyframes ml-pulse { 50% { opacity: 0.35; } }
 
 /* Body */
-.mlens .ml-body { position: relative; flex: 1 1 auto; display: flex; min-height: 0; min-width: 0; overflow: hidden; }
+.mlens .ml-body { position: relative; flex: 1 1 0%; display: flex; min-height: 0; min-width: 0; overflow: hidden; }
 .mlens .ml-sidebar, .mlens .ml-inspector {
     flex: none;
     min-height: 0;
@@ -192,10 +215,10 @@
 .mlens .ml-sidebar-inner { width: var(--ml-side-w); }
 .mlens .ml-inspector-body { width: var(--ml-insp-w); }
 
-.mlens .ml-stagewrap { position: relative; flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
-.mlens .ml-stage { position: relative; flex: 1 1 auto; min-height: 0; }
-.mlens .ml-view { position: absolute; inset: 0; display: flex; flex-direction: column; }
-.mlens .ml-view > * { flex: 1 1 auto; min-height: 0; }
+.mlens .ml-stagewrap { position: relative; flex: 1 1 0%; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.mlens .ml-stage { position: relative; flex: 1 1 0%; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.mlens .ml-view { flex: 1 1 0%; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.mlens .ml-view > * { flex: 1 1 0%; min-height: 0; }
 .mlens .ml-statelayer { position: absolute; inset: 0; z-index: 4; display: grid; place-items: center; background: var(--ml-bg); }
 .mlens .ml-loading { display: flex; flex-direction: column; align-items: center; gap: 14px; color: var(--ml-text-muted); }
 .mlens .ml-spinner { width: 22px; height: 22px; border-radius: 50%; border: 2px solid var(--ml-border-strong); border-top-color: var(--ml-accent); animation: ml-spin 0.8s linear infinite; }

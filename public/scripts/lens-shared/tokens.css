@@ -25,8 +25,8 @@
     --lw-raised: #1f2127;
     --lw-hover: rgba(255, 255, 255, 0.045);
     --lw-active: rgba(255, 255, 255, 0.08);
-    --lw-border: rgba(255, 255, 255, 0.07);
-    --lw-border-strong: rgba(255, 255, 255, 0.13);
+    --lw-border: #26282d;
+    --lw-border-strong: #35373d;
     --lw-text: #e9eaed;
     --lw-muted: #9da1ab;
     --lw-faint: #676b74;
@@ -90,7 +90,6 @@
     --wb-t-chat: var(--lw-t-chat);
     --wb-t-other: var(--lw-t-other);
     --wb-shadow: var(--lw-shadow);
-    --wb-scrim: var(--lw-scrim);
 }
 
 :is(.lw-surface, .wbench, .mlens, .olens, .rpdock)[data-theme="light"],
@@ -103,8 +102,8 @@
     --lw-raised: #ffffff;
     --lw-hover: rgba(15, 20, 30, 0.04);
     --lw-active: rgba(15, 20, 30, 0.075);
-    --lw-border: rgba(15, 20, 30, 0.08);
-    --lw-border-strong: rgba(15, 20, 30, 0.15);
+    --lw-border: #e8e9ec;
+    --lw-border-strong: #d8dadd;
     --lw-text: #1b1d22;
     --lw-muted: #5d626d;
     --lw-faint: #9196a0;
@@ -144,7 +143,7 @@
 }
 .lw-surface *, .lw-surface *::before, .lw-surface *::after { box-sizing: border-box; text-shadow: none; }
 .lw-surface [hidden] { display: none !important; }
-.lw-surface button, .lw-surface input, .lw-surface select, .lw-surface textarea { font: inherit; color: inherit; margin: 0; }
+.lw-surface button, .lw-surface input, .lw-surface select, .lw-surface textarea { font: inherit; color: inherit; margin: 0; box-shadow: none; }
 :is(.lw-surface, .wbench, .mlens, .olens, .rpdock) :is(
     input:not([type]),
     input[type="text"],
@@ -176,14 +175,17 @@
     border-color: var(--lw-ctl-focus-border, var(--lw-accent)) !important;
 }
 :is(.lw-surface, .wbench, .mlens, .olens, .rpdock) select:not(.luker_skill_chip_add_select) {
-    -webkit-appearance: none;
-    appearance: none;
-    background-image: url('/img/down-arrow.svg');
-    background-repeat: no-repeat;
-    background-position: right 9px center;
-    background-size: 9px 6px;
-    padding-right: 26px;
-    text-overflow: ellipsis;
+    -webkit-appearance: none !important;
+    appearance: none !important;
+    background-image: url('/img/down-arrow.svg') !important;
+    background-repeat: no-repeat !important;
+    background-position: right 9px center !important;
+    background-size: 9px 6px !important;
+    padding-right: 26px !important;
+    white-space: nowrap !important;
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
+    line-height: normal !important;
 }
 :is(.lw-surface, .wbench, .mlens, .olens, .rpdock) select option,
 :is(.lw-surface, .wbench, .mlens, .olens, .rpdock) select option:checked {
@@ -294,6 +296,11 @@
 }
 :is(.lw-surface, .wbench, .mlens, .olens, .rpdock) .lw-seg-btn:disabled { color: var(--lw-faint); cursor: not-allowed; }
 :is(.lw-surface, .wbench, .mlens, .olens, .rpdock) .lw-seg-badge { font-size: 11px; color: var(--lw-faint); font-variant-numeric: tabular-nums; }
+:is(.lw-surface, .wbench, .mlens, .olens, .rpdock) .lw-dirty-dot {
+    width: 7px; height: 7px; border-radius: 50%; flex: none;
+    background: var(--lw-amber);
+    box-shadow: 0 0 0 2px var(--lw-amber-soft);
+}
 :is(.lw-surface, .wbench, .mlens, .olens, .rpdock) .lw-seg.is-sm .lw-seg-btn { height: 24px; padding: 0 9px; font-size: 12px; }
 :is(.lw-surface, .wbench, .mlens, .olens, .rpdock) .lw-seg.is-block { display: flex; }
 :is(.lw-surface, .wbench, .mlens, .olens, .rpdock) .lw-seg.is-block .lw-seg-btn { flex: 1; }
@@ -378,7 +385,7 @@
 .lw-dialog-backdrop.lw-surface {
     position: absolute; inset: 0; z-index: 30;
     display: flex; justify-content: center; align-items: flex-start;
-    padding: min(14vh, 120px) 16px 16px;
+    padding: min(10%, 96px) 16px 16px;
     background: var(--lw-scrim);
     animation: lw-fade 140ms ease-out;
 }
@@ -387,7 +394,7 @@ body > .lw-dialog-backdrop.lw-surface {
     position: fixed;
 }
 :is(.lw-surface, .wbench, .mlens, .olens, .rpdock) .lw-dialog {
-    display: flex; flex-direction: column; width: min(480px, 100%); max-height: 80vh;
+    display: flex; flex-direction: column; width: min(480px, 100%); max-height: 100%;
     border-radius: var(--lw-r-lg); background: var(--lw-raised); box-shadow: var(--lw-shadow-3);
     overflow: hidden; outline: none; animation: lw-pop 160ms var(--lw-ease);
 }
@@ -415,3 +422,13 @@ body > .lw-dialog-backdrop.lw-surface {
 @keyframes lw-spin { to { transform: rotate(360deg); } }
 @keyframes lw-fade { from { opacity: 0; } }
 @keyframes lw-pop { from { opacity: 0; transform: translateY(-6px) scale(0.985); } }
+
+/* ---- Mobile / compact touch-target sizing ---- */
+:is(.lw-surface, .wbench, .mlens, .olens, .rpdock).is-compact .lw-ibtn { width: 36px; height: 36px; }
+:is(.lw-surface, .wbench, .mlens, .olens, .rpdock).is-compact .lw-ibtn.is-sm { width: 34px; height: 34px; }
+:is(.lw-surface, .wbench, .mlens, .olens, .rpdock).is-compact .lw-btn { height: 38px; padding: 0 14px; font-size: 13px; }
+:is(.lw-surface, .wbench, .mlens, .olens, .rpdock).is-compact .lw-btn.is-sm { height: 34px; padding: 0 12px; font-size: 12.5px; }
+:is(.lw-surface, .wbench, .mlens, .olens, .rpdock).is-compact .lw-select { height: 38px; padding: 0 28px 0 10px; font-size: 13px; }
+:is(.lw-surface, .wbench, .mlens, .olens, .rpdock).is-compact .lw-check { min-height: 38px; align-items: center; padding: 6px 8px; }
+:is(.lw-surface, .wbench, .mlens, .olens, .rpdock).is-compact .lw-switch { min-height: 38px; }
+:is(.lw-surface, .wbench, .mlens, .olens, .rpdock).is-compact .lw-seg-btn { height: 32px; padding: 0 12px; }

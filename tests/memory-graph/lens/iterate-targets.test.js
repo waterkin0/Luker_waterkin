@@ -145,8 +145,10 @@ function makeConfigHarness({
         : [];
     const mgSettings = {
         nodeTypeSchema: clone(DEFAULT_SCHEMA),
+        configIterSystemPrompt: DEFAULT_CONFIG_ITER_SYSTEM_PROMPT,
+        promptDefaultsInitialized: true,
         recallMaxIterations: 3,
-        recentRawTurns: 2,
+        updateEvery: 2,
         ...clone(globalSettings),
     };
     const invalidateMock = jest.fn();
@@ -323,18 +325,18 @@ describe('memory IterateTarget (config + schema)', () => {
         });
         const target = createMemoryConfigTarget(() => h.ctx, h.deps);
         const prompt = await target.prompt({}, 'global', h.ctx);
-        expect(prompt).toContain('CUSTOM CONFIG ITER PROMPT');
-        expect(prompt).not.toContain('DEPRECATED SCHEMA PROMPT');
+        expect(prompt).toBe('CUSTOM CONFIG ITER PROMPT');
 
         const info = await target.promptInfo(h.ctx);
         expect(info.custom).toBe(true);
         expect(info.text).toBe('CUSTOM CONFIG ITER PROMPT');
 
-        // Without configIterSystemPrompt, falls back to DEFAULT_CONFIG_ITER_SYSTEM_PROMPT even if schemaIterSystemPrompt is set
         delete h.mgSettings.configIterSystemPrompt;
-        const defaultPrompt = await target.prompt({}, 'global', h.ctx);
-        expect(defaultPrompt).toBe(DEFAULT_CONFIG_ITER_SYSTEM_PROMPT);
+        await expect(target.prompt({}, 'global', h.ctx)).rejects.toThrow();
         expect((await target.promptInfo(h.ctx)).custom).toBe(false);
+        expect((await target.promptInfo(h.ctx)).text).toBe('');
+        h.mgSettings.configIterSystemPrompt = '';
+        await expect(target.prompt({}, 'global', h.ctx)).rejects.toThrow();
     });
 
     test('character scope exposes LOREBOOK_READ_TOOL_DEFS + mg_schema_* + mg_config_* and dispatches lorebook reads via runLorebookReadTool', async () => {
@@ -466,7 +468,7 @@ describe('memory IterateTarget (config + schema)', () => {
         ai = await target.runEdit({
             id: 'e2',
             name: 'mg_config_set_fields',
-            args: { set: { 'settings.recentRawTurns': 6 } },
+            args: { set: { 'settings.updateEvery': 6 } },
         }, ai);
 
         const keys = diffUnits(target.units(base), target.units(ai)).map(c => c.key);
@@ -477,13 +479,13 @@ describe('memory IterateTarget (config + schema)', () => {
             0,
             'memory_graph',
             expect.objectContaining({
-                advancedOverride: { recentRawTurns: 6 },
+                advancedOverride: { updateEvery: 6 },
             }),
             { requireSaved: true },
         );
         expect(h.characters[0].data.extensions.memory_graph.schemaOverride.some(t => t.id === 'quest')).toBe(true);
         // Global settings untouched
-        expect(h.mgSettings.recentRawTurns).toBe(2);
+        expect(h.mgSettings.updateEvery).toBe(2);
         expect(h.mgSettings.nodeTypeSchema.some(t => t.id === 'quest')).toBe(false);
         expect(h.invalidateMock).toHaveBeenCalledTimes(1);
 
@@ -511,12 +513,12 @@ describe('memory IterateTarget (config + schema)', () => {
         const ai = await target.runEdit({
             id: 'e1',
             name: 'mg_config_set_fields',
-            args: { set: { 'settings.recentRawTurns': 8 } },
+            args: { set: { 'settings.updateEvery': 8 } },
         }, clone(base));
-        const keys = ['settings:recentRawTurns'];
+        const keys = ['settings:updateEvery'];
         await expect(target.commit(loaded.target, base, target.rebuild(base, ai, keys), keys))
             .rejects.toThrow(/disk write denied/);
-        expect(h.mgSettings.recentRawTurns).toBe(2);
+        expect(h.mgSettings.updateEvery).toBe(2);
     });
 
     test('renderControls provides reset_to_blank and character reset_to_global matching control actions', async () => {
@@ -662,7 +664,8 @@ describe('memory IterateTarget (config + schema)', () => {
         const promptNoOverride = await target.prompt(loaded.live, 'character', h.ctx);
         const toolsNoOverride = (await target.tools(loaded.live, 'character', h.ctx)).map(t => t.function.name);
         expect(scopeSpy).toHaveBeenCalledTimes(1);
-        expect(promptNoOverride).toContain('This card has NO schema override yet');
+        expect(typeof promptNoOverride).toBe('string');
+        expect(promptNoOverride.length).toBeGreaterThan(0);
         expect(toolsNoOverride).not.toContain('luker_mg_schema_reset_live_to_global');
 
         // Explicit extra.target with hasOverride: true drives both prompt and tools without re-querying.
@@ -670,7 +673,7 @@ describe('memory IterateTarget (config + schema)', () => {
         const promptOverride = await target.prompt(clone(loaded.live), 'character', h.ctx, { target: explicitTarget });
         const toolsOverride = (await target.tools(clone(loaded.live), 'character', h.ctx, { target: explicitTarget })).map(t => t.function.name);
         expect(scopeSpy).toHaveBeenCalledTimes(1);
-        expect(promptOverride).not.toContain('This card has NO schema override yet');
+        expect(promptOverride).not.toBe(promptNoOverride);
         expect(toolsOverride).toContain('luker_mg_schema_reset_live_to_global');
     });
 });
@@ -694,7 +697,8 @@ describe('memory_graph IterateTarget (chat scope + graph-revision + vector sync)
         let activeChatKey = chatId ? `char:${avatar}:${chatId}` : '';
         const mgSettings = {
             nodeTypeSchema: clone(DEFAULT_SCHEMA),
-            graphIterSystemPrompt: '',
+            graphIterSystemPrompt: DEFAULT_GRAPH_ITER_SYSTEM_PROMPT,
+            promptDefaultsInitialized: true,
             requestApiPresetName: 'Conn1',
             requestLlmPresetName: 'Preset1',
         };
@@ -814,6 +818,8 @@ describe('memory_graph IterateTarget (chat scope + graph-revision + vector sync)
         expect(await tOpen.prompt({}, 'chat', hOpen.ctx)).toBe(DEFAULT_GRAPH_ITER_SYSTEM_PROMPT);
         hOpen.mgSettings.graphIterSystemPrompt = 'CUSTOM GRAPH PROMPT';
         expect(await tOpen.prompt({}, 'chat', hOpen.ctx)).toBe('CUSTOM GRAPH PROMPT');
+        hOpen.mgSettings.graphIterSystemPrompt = '';
+        await expect(tOpen.prompt({}, 'chat', hOpen.ctx)).rejects.toThrow();
 
         const hClosed = makeGraphHarness({ chatId: '' });
         const tClosed = createMemoryGraphTarget(() => hClosed.ctx, hClosed.deps);

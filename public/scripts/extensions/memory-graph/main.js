@@ -32,15 +32,18 @@ import {
     buildRoundNodesSection,
     classifyExtractionMutation,
 } from './extraction-schedule.js';
-import { renderExtractionTemplate, resolveExtractionTemplate } from './prompt-units.js';
+import { readStoredPrompt, renderExtractionTemplate, resolveExtractionTemplate } from './prompt-units.js';
 export { DEFAULT_PER_TYPE_INSTRUCTIONS, computeActiveExtractionTypes };
 import {
     configure as configureCharacterOverrides,
+    getCurrentAvatar,
+    getCharacterAdvancedOverrideByAvatar,
     getEffectiveSettings,
     getEffectiveNodeTypeSchema,
     getSchemaScopeInfo,
     getAdvancedScopeInfo,
     persistCharacterAdvancedOverride,
+    persistCharacterAdvancedOverridePatch,
     removeCharacterAdvancedOverride,
 } from './character-overrides.js';
 import { registerMemoryGraphCardBindingSlot } from './card-binding-slot.js';
@@ -50,21 +53,15 @@ import {
     clearImportedStoreTransientState,
     bindImportedStoreToAssistantFloor,
 } from './import-export.js';
-import { DEFAULT_CONFIG_ITER_SYSTEM_PROMPT } from './config-iteration/system-prompt.js';
-import { DEFAULT_GRAPH_ITER_SYSTEM_PROMPT } from './graph-iteration/system-prompt.js';
 import { migrateConfigIterationPrompt } from './config-iteration/prompt-migration.js';
 import {
-    DEFAULT_EXTRACT_EDGE_RULES,
-    DEFAULT_EXTRACT_TEMPLATE,
     DEFAULT_EVENT_COMPRESS_INSTRUCTION,
-    DEFAULT_CRAWL_SYSTEM_PROMPT,
-    DEFAULT_RAG_REWRITE_SYSTEM_PROMPT,
-    DEFAULT_RECALL_FINALIZE_SYSTEM_PROMPT,
-    DEFAULT_RECALL_ROUTE_SYSTEM_PROMPT,
 } from './default-prompts.js';
 import {
     ADVANCED_SETTING_DEFAULTS,
     applyAdvancedSettings,
+    migrateAdvancedPromptSettings,
+    migrateLegacyWorldInfoToggle,
     normalizeAdvancedSettings,
     normalizeCrawlCandidateLimit,
     normalizeExtractExcludeRecentTurns,
@@ -341,7 +338,6 @@ export const defaultSettings = {
     autoExtractionEnabled: true,
     autoCompressionEnabled: true,
     ...ADVANCED_SETTING_DEFAULTS,
-    updateEvery: 1,
     maxTurns: 900,
     recallEnabled: true,
     recallMethod: 'llm',
@@ -680,16 +676,17 @@ function ensureSettings() {
         'recallInjectPositionSchemaVersion',
     );
 
+    migrateConfigIterationPrompt(extension_settings[MODULE_NAME]);
+    const migratedWorldInfo = migrateLegacyWorldInfoToggle(extension_settings[MODULE_NAME]);
     for (const [key, value] of Object.entries(defaultSettings)) {
         if (extension_settings[MODULE_NAME][key] === undefined) {
             extension_settings[MODULE_NAME][key] = cloneDefault(value);
         }
     }
 
-    // One-shot: carry a user-authored legacy schema prompt into the
-    // configuration prompt slot. Must run before the legacy normalization
-    // below rewrites the old key with the retired default.
-    migrateConfigIterationPrompt(extension_settings[MODULE_NAME]);
+    if (migrateAdvancedPromptSettings(extension_settings[MODULE_NAME]) || migratedWorldInfo) {
+        saveSettingsDebounced();
+    }
 
     const normalizedAdvanced = normalizeAdvancedSettings(extension_settings[MODULE_NAME], defaultSettings);
     for (const key of Object.keys(ADVANCED_SETTING_DEFAULTS)) {
@@ -724,10 +721,6 @@ function ensureSettings() {
         extension_settings[MODULE_NAME].autoExtractionEnabled !== false;
     extension_settings[MODULE_NAME].autoCompressionEnabled =
         extension_settings[MODULE_NAME].autoCompressionEnabled !== false;
-    extension_settings[MODULE_NAME].updateEvery = Math.max(
-        1,
-        Math.floor(Number(extension_settings[MODULE_NAME].updateEvery) || defaultSettings.updateEvery),
-    );
     // RAG per-type quota default. 0 disables bucketing (single shared pool).
     const ragDefaultPerTypeKRaw = Number(extension_settings[MODULE_NAME].ragDefaultPerTypeK);
     extension_settings[MODULE_NAME].ragDefaultPerTypeK = Math.max(
@@ -774,10 +767,9 @@ export function normalizeLegacyRecallSettings(settings) {
     delete settings.diffusionTopK;
     delete settings.diffusionTeleportAlpha;
     delete settings.enableRerank;
-    // Legacy: mainInjectionAssistantTurnsWindow was a separate setting that
-    // duplicated recentRawTurns' meaning ("how many trailing assistant turns
-    // are already visible as raw text"). Collapsed into recentRawTurns alone.
+    // Legacy recent-window injection exclusion settings: removed.
     delete settings.mainInjectionAssistantTurnsWindow;
+    delete settings.recentRawTurns;
     return settings;
 }
 
@@ -2525,7 +2517,8 @@ function appendUniqueWorldInfoEntries(payload, field, incomingEntries = []) {
     return changed;
 }
 
-async function resolveMemoryGraphWorldInfo(context, settings, {
+async function resolveMemoryGraphWorldInfo(context, {
+    includeWorldInfo = true,
     worldInfoMessages = null,
     runtimeWorldInfo = null,
     forceWorldInfoResimulate = false,
@@ -2533,8 +2526,7 @@ async function resolveMemoryGraphWorldInfo(context, settings, {
     abortSignal = null,
     recallRunToken = 0,
 } = {}) {
-    const includeWorldInfoWithPreset = settings?.includeWorldInfoWithPreset !== false;
-    if (!includeWorldInfoWithPreset) {
+    if (includeWorldInfo === false) {
         return {};
     }
     if (!forceWorldInfoResimulate && hasEffectiveRuntimeWorldInfo(runtimeWorldInfo)) {
@@ -3095,6 +3087,7 @@ async function runFunctionCallTask(context, settings, {
     taskMessages: taskMessagesOverride = null,
     promptPresetName = '',
     apiPresetName = '',
+    includeWorldInfo = false,
     worldInfoMessages = null,
     runtimeWorldInfo = null,
     forceWorldInfoResimulate = false,
@@ -3112,7 +3105,8 @@ async function runFunctionCallTask(context, settings, {
     }
     throwIfRecallRunInvalid(recallRunToken, abortSignal, 'Memory recall aborted.');
 
-    const resolvedWorldInfo = await resolveMemoryGraphWorldInfo(context, settings, {
+    const resolvedWorldInfo = await resolveMemoryGraphWorldInfo(context, {
+        includeWorldInfo,
         worldInfoMessages,
         runtimeWorldInfo,
         forceWorldInfoResimulate,
@@ -3169,7 +3163,11 @@ function buildDynamicToolDescription(spec = {}, mode = 'create') {
     const chunks = [];
     if (normalizedMode === 'edit') {
         chunks.push(`Edit semantic node for type "${typeId}" (table "${tableName || typeId}") by node_id.`);
-        chunks.push('Provide only changed fields in set_fields. Existing fields not mentioned will stay unchanged.');
+        if (fields.includes('title')) {
+            chunks.push('Use top-level title to rename; provide other changed fields in set_fields. Existing fields not mentioned will stay unchanged.');
+        } else {
+            chunks.push('Provide only changed fields in set_fields. Existing fields not mentioned will stay unchanged.');
+        }
     } else {
         chunks.push(`Create semantic node for type "${typeId}" (table "${tableName || typeId}").`);
         chunks.push('Use this tool only for creating new nodes.');
@@ -3212,7 +3210,6 @@ function buildDynamicExtractTools(schema = [], options = {}) {
     const tools = [];
     const specByToolName = new Map();
     const usedNames = new Set();
-    const allowEditDelete = options?.allowEditDelete !== false;
     const allowLinks = options?.allowLinks !== false;
     const activeTypes = options?.activeTypes instanceof Set ? options.activeTypes : null;
 
@@ -3238,7 +3235,7 @@ function buildDynamicExtractTools(schema = [], options = {}) {
         }
         usedNames.add(createToolName);
         let editToolName = '';
-        if (isEditableType && allowEditDelete) {
+        if (isEditableType) {
             editToolName = `${baseName}_edit`;
             suffix = 2;
             while (usedNames.has(editToolName)) {
@@ -3248,7 +3245,7 @@ function buildDynamicExtractTools(schema = [], options = {}) {
             usedNames.add(editToolName);
         }
         let deleteToolName = '';
-        if (isEditableType && allowEditDelete) {
+        if (isEditableType) {
             deleteToolName = `${baseName}_delete`;
             suffix = 2;
             while (usedNames.has(deleteToolName)) {
@@ -3307,8 +3304,9 @@ function buildDynamicExtractTools(schema = [], options = {}) {
             }
             createProperties[field] = { type: 'string' };
         }
+        const nonTitleFields = filteredFields.filter(field => field !== 'title');
         const editFieldProperties = {};
-        for (const field of fieldSet) {
+        for (const field of nonTitleFields) {
             editFieldProperties[field] = { type: 'string' };
         }
 
@@ -3337,7 +3335,26 @@ function buildDynamicExtractTools(schema = [], options = {}) {
                 },
             },
         });
-        if (isEditableType && allowEditDelete) {
+        if (isEditableType) {
+            const editProperties = {
+                node_id: { type: 'string', description: 'When referencing an existing node, use only an id that appears in graph_data.nodes.' },
+                title: { type: 'string' },
+            };
+            if (nonTitleFields.length > 0) {
+                editProperties.set_fields = {
+                    type: 'object',
+                    properties: editFieldProperties,
+                    additionalProperties: false,
+                };
+                editProperties.clear_fields = {
+                    type: 'array',
+                    items: {
+                        type: 'string',
+                        enum: nonTitleFields,
+                    },
+                };
+            }
+            editProperties.reason = { type: 'string' };
             tools.push({
                 type: 'function',
                 function: {
@@ -3351,30 +3368,14 @@ function buildDynamicExtractTools(schema = [], options = {}) {
                     }, 'edit'),
                     parameters: {
                         type: 'object',
-                        properties: {
-                            node_id: { type: 'string', description: 'When referencing an existing node, use only an id that appears in graph_data.nodes.' },
-                            title: { type: 'string' },
-                            set_fields: {
-                                type: 'object',
-                                properties: editFieldProperties,
-                                additionalProperties: false,
-                            },
-                            clear_fields: {
-                                type: 'array',
-                                items: {
-                                    type: 'string',
-                                    enum: filteredFields,
-                                },
-                            },
-                            reason: { type: 'string' },
-                        },
+                        properties: editProperties,
                         required: ['node_id'],
                         additionalProperties: false,
                     },
                 },
             });
         }
-        if (isEditableType && allowEditDelete) {
+        if (isEditableType) {
             tools.push({
                 type: 'function',
                 function: {
@@ -3400,7 +3401,7 @@ function buildDynamicExtractTools(schema = [], options = {}) {
             columnHints: filteredColumnHints,
             op: 'create',
         });
-        if (isEditableType && allowEditDelete) {
+        if (isEditableType) {
             specByToolName.set(editToolName, {
                 ...spec,
                 id: typeId,
@@ -3410,7 +3411,7 @@ function buildDynamicExtractTools(schema = [], options = {}) {
                 op: 'edit',
             });
         }
-        if (isEditableType && allowEditDelete) {
+        if (isEditableType) {
             specByToolName.set(deleteToolName, {
                 ...spec,
                 id: typeId,
@@ -4085,7 +4086,6 @@ async function extractNodesWithLLM(context, store, settings, schema, messageBatc
     const extractionMaxSeq = Number.isFinite(Number(options?.maxSeq))
         ? Math.max(0, Math.floor(Number(options.maxSeq)))
         : null;
-    const rebuildCreateOnly = Boolean(options?.rebuildCreateOnly);
     const crawlGraph = options?.crawlGraph && typeof options.crawlGraph === 'object' ? options.crawlGraph : null;
     const includeEdges = options?.includeEdges !== false;
     const includeLinks = options?.includeLinks !== false;
@@ -4163,7 +4163,8 @@ async function extractNodesWithLLM(context, store, settings, schema, messageBatc
         nodesBlock: buildExtractionNodesBlock(schema, activeTypes),
         edgesBlock: includeEdges ? buildExtractionEdgesBlock(edgeRules) : '',
     });
-    const resolvedExtractWorldInfo = await resolveMemoryGraphWorldInfo(context, settings, {
+    const resolvedExtractWorldInfo = await resolveMemoryGraphWorldInfo(context, {
+        includeWorldInfo: settings?.extractIncludeWorldInfo !== false,
         worldInfoMessages: messages.map(item => ({
             role: item.role,
             content: item.text,
@@ -4173,7 +4174,6 @@ async function extractNodesWithLLM(context, store, settings, schema, messageBatc
         abortSignal: options?.abortSignal || null,
     });
     const { tools, specByToolName } = buildDynamicExtractTools(schema, {
-        allowEditDelete: !rebuildCreateOnly,
         activeTypes,
         allowLinks: includeLinks,
     });
@@ -5370,7 +5370,7 @@ async function buildExtractionCrawlGraph(context, store, settings, schema, messa
         // short clause of content to be worth prompt tokens.
         .filter(item => item.trim().length > 8)
         .join('\n');
-    const candidatePool = Array.from(readApi.listVisibleCandidates({ excludeRecentMessages: 0, seqWindow: maxSeq === null ? undefined : { to: maxSeq } }) || [])
+    const candidatePool = Array.from(readApi.listVisibleCandidates({ seqWindow: maxSeq === null ? undefined : { to: maxSeq } }) || [])
         .filter(isAsOfNode);
     const visibleCandidates = limit > 0 ? candidatePool.slice(0, limit) : candidatePool;
     const candidates = visibleCandidates
@@ -5380,7 +5380,7 @@ async function buildExtractionCrawlGraph(context, store, settings, schema, messa
     const readKeys = new Set();
     const observations = [];
     const tools = buildExtractionCrawlTools();
-    const systemPrompt = String(settings?.extractCrawlSystemPrompt || '').trim() || DEFAULT_CRAWL_SYSTEM_PROMPT;
+    const systemPrompt = readStoredPrompt(settings?.extractCrawlSystemPrompt, 'Extraction Crawl Prompt');
     let round = 0;
     while (round < maxRounds) {
         round += 1;
@@ -5610,7 +5610,6 @@ async function processConcurrentBatch(context, store, settings, schema, extractB
     maxSeq,
     minSeq,
     abortSignal,
-    rebuildCreateOnly,
     onPhaseProgress,
 } = {}) {
     const readStore = normalizeStoreForRuntime(store);
@@ -5633,7 +5632,6 @@ async function processConcurrentBatch(context, store, settings, schema, extractB
         const operations = await extractNodesWithLLM(context, readStore, settings, schema, extractBatch, {
             maxSeq,
             abortSignal,
-            rebuildCreateOnly,
             crawlGraph: await buildCrawl(),
             types: new Set([typeId]),
             includeEdges: false,
@@ -5666,7 +5664,6 @@ async function processConcurrentBatch(context, store, settings, schema, extractB
     const edgeOperations = await extractNodesWithLLM(context, readStore, settings, schema, extractBatch, {
         maxSeq,
         abortSignal,
-        rebuildCreateOnly,
         crawlGraph: await buildCrawl(),
         types: new Set(),
         includeEdges: true,
@@ -5704,14 +5701,12 @@ async function processPendingMessageBatchWithLLM(context, store, settings, schem
             maxSeq: extractionMaxSeq,
             minSeq: extractionMinSeq,
             abortSignal: options?.abortSignal || null,
-            rebuildCreateOnly: Boolean(options?.rebuildCreateOnly),
             onPhaseProgress: options?.onPhaseProgress,
         });
     }
     const operations = await extractNodesWithLLM(context, store, settings, schema, extractBatch, {
         maxSeq: extractionMaxSeq,
         abortSignal: options?.abortSignal || null,
-        rebuildCreateOnly: Boolean(options?.rebuildCreateOnly),
         crawlGraph: String(settings?.extractMode || '').toLowerCase() === 'crawl'
             ? await buildExtractionCrawlGraph(context, store, settings, schema, extractBatch, { maxSeq: extractionMaxSeq, abortSignal: options?.abortSignal || null })
             : null,
@@ -5997,7 +5992,6 @@ async function runExtractionForStore(context, store, {
     onBatchApplied = null,
     onCompressionApplied = null,
     onPhaseProgress = null,
-    rebuildCreateOnly = false,
     getEffectiveLatestSeq = null,
 } = {}) {
     const settings = getEffectiveSettings(context, getSettings());
@@ -6109,7 +6103,6 @@ async function runExtractionForStore(context, store, {
                     {
                         compressionStats,
                         abortSignal,
-                        rebuildCreateOnly: Boolean(rebuildCreateOnly),
                         onPhaseProgress: batchOnPhaseProgress,
                     },
                 );
@@ -6283,7 +6276,7 @@ function buildRecallDebugCoreChat(context, queryText, settings = null) {
     const source = Array.isArray(context?.chat) ? context.chat : [];
     const recentTurns = Math.max(
         1,
-        Math.min(60, Math.floor(Number(settings?.recentRawTurns ?? defaultSettings.recentRawTurns))),
+        sanitizeRecallQueryMessages(settings?.recallQueryMessages, defaultSettings.recallQueryMessages),
     );
     const recentMessageLimit = Math.max(2, recentTurns * 2);
     const history = [];
@@ -6429,7 +6422,7 @@ async function runQueryRewrite(context, settings, queryBundle, opts = {}) {
         return null;
     }
     const llmPresetName = String(settings?.ragRewriteLlmPresetName || '').trim();
-    const systemPrompt = String(settings?.ragRewriteSystemPrompt || '').trim() || DEFAULT_RAG_REWRITE_SYSTEM_PROMPT;
+    const systemPrompt = readStoredPrompt(settings?.ragRewriteSystemPrompt, 'Query rewrite system prompt');
     const recentMessages = Array.isArray(queryBundle?.recent_messages) ? queryBundle.recent_messages : [];
     if (recentMessages.length === 0) {
         return null;
@@ -6801,17 +6794,13 @@ export function buildRecallRouteCandidatePool(rootCandidates, alwaysInjectSet, s
     return picked;
 }
 
-export function collectRootCandidates(store, settings, queryBundle = { fullText: '' }, alwaysInjectNodes = [], context = null, {
-    latestSeqIndex = -1,
-    excludeMessages = 0,
-} = {}) {
+export function collectRootCandidates(store, settings, queryBundle = { fullText: '' }, alwaysInjectNodes = [], context = null) {
     void queryBundle;
     const schema = getEffectiveNodeTypeSchema(context, settings);
     const visibleRows = buildGraphNodeHints(store, schema, 0);
     const visibleNodes = visibleRows
         .map((row) => store?.nodes?.[String(row?.id || '')] || null)
-        .filter((node) => Boolean(node) && !node.archived && !isRecallDiagnosticNode(node))
-        .filter((node) => !isNodeInRecentExcludeWindow(node, latestSeqIndex, excludeMessages));
+        .filter((node) => Boolean(node) && !node.archived && !isRecallDiagnosticNode(node));
     const merged = [
         ...getSortedNodesByRecency(alwaysInjectNodes.filter(Boolean)),
         ...getSortedNodesByRecency(visibleNodes),
@@ -6838,7 +6827,7 @@ function normalizeEdgeTypeList(rawTypes) {
 }
 
 async function chooseRecallRoute(context, settings, recallState) {
-    const routeSystemPrompt = String(settings?.recallRouteSystemPrompt || '').trim() || DEFAULT_RECALL_ROUTE_SYSTEM_PROMPT;
+    const routeSystemPrompt = readStoredPrompt(settings?.recallRouteSystemPrompt, 'Recall Routing Prompt');
     const alwaysInjectIds = Array.isArray(recallState?.alwaysInjectIds) ? recallState.alwaysInjectIds : [];
     const candidateSet = new Set((recallState.candidates || []).map(node => String(node?.id || '')).filter(Boolean));
     if (candidateSet.size === 0) {
@@ -6901,8 +6890,6 @@ async function chooseRecallRoute(context, settings, recallState) {
             alwaysInjectNodeIds: alwaysInjectIds,
             schemaOverview,
             selectionConstraints: {
-                recent_message_window: Math.max(3, Number(settings.recentRawTurns ?? defaultSettings.recentRawTurns)),
-                injection_exclude_recent_messages: Math.max(0, Number(settings.recentRawTurns ?? defaultSettings.recentRawTurns)),
                 recall_query_recent_messages: sanitizeRecallQueryMessages(settings.recallQueryMessages),
             },
         });
@@ -6919,6 +6906,7 @@ async function chooseRecallRoute(context, settings, recallState) {
             ],
             apiPresetName: settings.recallApiPresetName || '',
             promptPresetName: String(settings.recallPresetName || '').trim(),
+            includeWorldInfo: settings?.recallIncludeWorldInfo !== false,
             worldInfoMessages: Array.isArray(recallState?.worldInfoMessages) ? recallState.worldInfoMessages : null,
             runtimeWorldInfo: recallState?.runtimeWorldInfo && typeof recallState.runtimeWorldInfo === 'object'
                 ? recallState.runtimeWorldInfo
@@ -7079,7 +7067,7 @@ export function expandRouteCandidates(store, route, rootCandidates) {
 }
 
 async function chooseFocusNodes(context, settings, recallState) {
-    const finalizeSystemPrompt = String(settings?.recallFinalizeSystemPrompt || '').trim() || DEFAULT_RECALL_FINALIZE_SYSTEM_PROMPT;
+    const finalizeSystemPrompt = readStoredPrompt(settings?.recallFinalizeSystemPrompt, 'Recall Selection Prompt');
     const alwaysInjectIds = Array.isArray(recallState?.alwaysInjectIds) ? recallState.alwaysInjectIds : [];
     const candidateSet = new Set((recallState.candidates || []).map(node => String(node?.id || '')).filter(Boolean));
     if (candidateSet.size === 0) {
@@ -7108,8 +7096,6 @@ async function chooseFocusNodes(context, settings, recallState) {
             selectionConstraints: {
                 include_non_event_nodes: true,
                 require_event_continuity: true,
-                recent_message_window: Math.max(3, Number(settings.recentRawTurns ?? defaultSettings.recentRawTurns)),
-                injection_exclude_recent_messages: Math.max(0, Number(settings.recentRawTurns ?? defaultSettings.recentRawTurns)),
                 recall_query_recent_messages: sanitizeRecallQueryMessages(settings.recallQueryMessages),
                 min_event_nodes_if_available: 2,
             },
@@ -7127,6 +7113,7 @@ async function chooseFocusNodes(context, settings, recallState) {
             ],
             apiPresetName: settings.recallApiPresetName || '',
             promptPresetName: String(settings.recallPresetName || '').trim(),
+            includeWorldInfo: settings?.recallIncludeWorldInfo !== false,
             worldInfoMessages: Array.isArray(recallState?.worldInfoMessages) ? recallState.worldInfoMessages : null,
             runtimeWorldInfo: recallState?.runtimeWorldInfo && typeof recallState.runtimeWorldInfo === 'object'
                 ? recallState.runtimeWorldInfo
@@ -7246,41 +7233,20 @@ export function selectVisibleNodesForType(store, typeNodes, type, compressionMod
 }
 
 export function collectAlwaysInjectNodes(store, settings, context = null, options = {}) {
-    // `options.seqWindowFrom?: number` — when set, post-filter the picked nodes
-    // to DROP those whose `node.seqTo >= seqWindowFrom` (boundary exclusive on
-    // the kept side: keep `seqTo < seqWindowFrom` only). When unset / non-finite,
-    // behavior is unchanged. The window is applied after per-type selection so
-    // type / compression behavior is preserved.
-    //
-    // Caller intent: `seqWindowFrom` is the lower bound of the raw-visible
-    // recent-turns window. Nodes whose seqTo lands inside that window are
-    // already covered by raw text in the prompt, so injecting their semantic
-    // summary again is redundant; only nodes that end strictly before the
-    // raw-visible region carry information the main context cannot otherwise
-    // see.
-    //
     // `options.seqCutoffFrom?: number` — when finite, DROP any picked node
     // whose `seqTo < seqCutoffFrom`. Kept side is inclusive on the lower
-    // bound: keep `seqTo >= seqCutoffFrom` only. Unlike `seqWindowFrom`
-    // (which drops NEW nodes because raw text already covers them), this
-    // filter drops OLD nodes past a user-configured recency horizon —
-    // they fall back to recall-only. Applied uniformly to ALL always-inject
-    // types INCLUDING `event_table` AND latestOnly types (character_sheet
-    // etc.): if a latestOnly entity has not been updated within the recency
-    // horizon, its snapshot is not injected persistently and must be
-    // recalled on demand.
+    // bound: keep `seqTo >= seqCutoffFrom` only. This filter drops OLD nodes
+    // past a user-configured recency horizon — they fall back to recall-only.
+    // Applied uniformly to ALL always-inject types INCLUDING `event_table`
+    // AND latestOnly types (character_sheet etc.): if a latestOnly entity has
+    // not been updated within the recency horizon, its snapshot is not
+    // injected persistently and must be recalled on demand.
     //
     // Dropped nodes remain in the recall candidate pool automatically
     // because the caller derives the "always-inject id set" from THIS
     // function's return value — a node not in that set is not excluded
     // from recall route candidates (see `routeCandidates` filter in
     // `runRecallPipeline`).
-    //
-    // latestOnly types (character_sheet / location_state / thread) are
-    // intentionally exempt from `seqWindowFrom` only — their picked nodes
-    // are current-truth snapshots that must inject even when their seqTo
-    // overlaps the raw-visible window, otherwise the main context loses
-    // authoritative state. They are NOT exempt from `seqCutoffFrom`.
     const alwaysSpecs = getEffectiveNodeTypeSchema(context, settings)
         .filter((spec) => {
             const tableName = String(spec?.tableName || '').trim().toLowerCase();
@@ -7289,7 +7255,6 @@ export function collectAlwaysInjectNodes(store, settings, context = null, option
         })
         .map(spec => ({
             type: String(spec.id || '').toLowerCase(),
-            latestOnly: Boolean(spec?.latestOnly),
             compression: getSemanticCompressionConfig(settings, String(spec.id || '').toLowerCase(), context),
         }))
         .filter(spec => spec.type);
@@ -7297,7 +7262,6 @@ export function collectAlwaysInjectNodes(store, settings, context = null, option
         return [];
     }
 
-    const latestOnlyTypes = new Set(alwaysSpecs.filter(spec => spec.latestOnly).map(spec => spec.type));
     const picked = [];
     const seen = new Set();
     for (const spec of alwaysSpecs) {
@@ -7318,30 +7282,17 @@ export function collectAlwaysInjectNodes(store, settings, context = null, option
         }
     }
 
-    const seqWindowFromRaw = Number(options?.seqWindowFrom);
-    const windowed = Number.isFinite(seqWindowFromRaw)
-        ? picked.filter((node) => {
-            const nodeType = String(node?.type || '').toLowerCase();
-            // latestOnly types are exempt — their snapshots are current truth
-            // and must inject even when seqTo overlaps the raw-visible window.
-            if (latestOnlyTypes.has(nodeType)) {
-                return true;
-            }
-            return Number.isFinite(Number(node?.seqTo)) && Number(node.seqTo) < seqWindowFromRaw;
-        })
-        : picked;
-
     // Recency horizon cutoff: within any type (latestOnly INCLUDED), drop
     // nodes whose seqTo is strictly less than seqCutoffFrom. Dropped nodes
     // fall back to recall-only (see class comment above).
     const seqCutoffFromRaw = Number(options?.seqCutoffFrom);
     const capped = Number.isFinite(seqCutoffFromRaw)
-        ? windowed.filter((node) => {
+        ? picked.filter((node) => {
             const toSeq = Number(node?.seqTo);
             if (!Number.isFinite(toSeq)) return false;
             return toSeq >= seqCutoffFromRaw;
         })
-        : windowed;
+        : picked;
 
     return capped.sort(compareNodesByTimeline);
 }
@@ -7355,27 +7306,6 @@ function getNodeSeqRange(node) {
 
 export function getLatestSeqIndex(store) {
     return Math.max(-1, getStoreCoveredSeqTo(store));
-}
-
-// Compute the seq-based lower bound for the raw-visible recent-turns window.
-// Nodes whose seqTo lands at or above this bound are already covered by
-// raw dialogue in the main prompt, so persistent injection of their
-// semantic form is redundant.
-//
-// Returns `undefined` when `recentRawTurns <= 0` — callers should omit the
-// option from `collectAlwaysInjectNodes` in that case.
-//
-// PASSED BY: syncPersistentLorebookProjection only. Recall pipeline callers
-// intentionally do NOT pass this (recall candidate pool must remain
-// unaffected by the injection window so new always-inject nodes stay
-// recallable when relevant).
-function computeRecentRawWindowFrom(store, settings) {
-    const recentRawTurns = Math.max(
-        0,
-        Math.floor(Number(settings?.recentRawTurns ?? defaultSettings.recentRawTurns)),
-    );
-    if (recentRawTurns <= 0) return undefined;
-    return Math.max(0, getLatestSeqIndex(store) - recentRawTurns + 1);
 }
 
 // Compute the seq-based lower bound for the persistent-injection recency
@@ -7411,14 +7341,8 @@ export function computePersistentInjectionSeqCutoff(store, settings) {
 
 // Build the `options` object recall pipelines pass to
 // `collectAlwaysInjectNodes`. Includes `seqCutoffFrom` (persistent-injection
-// recency horizon, so horizon-dropped nodes leave the always-inject set and
-// become recall candidates) but NEVER `seqWindowFrom` — the recall
-// candidate pool must be unaffected by the raw-visible recent-turns window
-// so new always-inject nodes remain recallable when relevant.
-//
-// Sync-persistent-injection uses `computeRecentRawWindowFrom` +
-// `computePersistentInjectionSeqCutoff` directly, not this helper — it
-// passes BOTH windows.
+// recency horizon) so horizon-dropped nodes leave the always-inject set and
+// become recall candidates.
 export function computeRecallAlwaysInjectOptions(store, settings) {
     const options = {};
     const seqCutoffFrom = computePersistentInjectionSeqCutoff(store, settings);
@@ -7463,19 +7387,6 @@ function getRecentMessagesByAssistantTurns(messages, keepAssistantTurns) {
     }
 
     return source.slice(startIndex);
-}
-
-export function isNodeInRecentExcludeWindow(node, latestSeqIndex, excludeMessages) {
-    const windowSize = Math.max(0, Number(excludeMessages || 0));
-    if (windowSize <= 0 || latestSeqIndex < 0 || !node) {
-        return false;
-    }
-    const toSeq = Number(node?.seqTo ?? NaN);
-    if (!Number.isFinite(toSeq)) {
-        return false;
-    }
-    const cutoff = latestSeqIndex - windowSize + 1;
-    return Number.isFinite(cutoff) && toSeq >= cutoff;
 }
 
 function toMarkdownTable(headers, rows) {
@@ -7864,16 +7775,12 @@ async function syncPersistentLorebookProjection(context, settings, store) {
             alwaysInjectNodes: [],
         };
     }
-    // seqWindowFrom (raw-visible recent-turns window) and seqCutoffFrom
-    // (persistent-injection recency horizon) are both derived from settings
-    // via the exported helpers so recall pipeline call sites can compute
-    // the same seqCutoffFrom bound — that's how horizon-dropped nodes
-    // fall back to being recallable instead of vanishing from both
-    // channels. See computePersistentInjectionSeqCutoff docs.
-    const seqWindowFrom = computeRecentRawWindowFrom(store, settings);
+    // seqCutoffFrom (persistent-injection recency horizon) is derived via
+    // computePersistentInjectionSeqCutoff so sync and recall sides share the
+    // exact same bound — horizon-dropped nodes fall back to recall instead of
+    // vanishing from both channels.
     const seqCutoffFrom = computePersistentInjectionSeqCutoff(store, settings);
     const collectOptions = {};
-    if (seqWindowFrom !== undefined) collectOptions.seqWindowFrom = seqWindowFrom;
     if (seqCutoffFrom !== undefined) collectOptions.seqCutoffFrom = seqCutoffFrom;
     const alwaysInjectNodes = collectAlwaysInjectNodes(
         store,
@@ -7978,8 +7885,8 @@ async function runLLMDrivenRecall(context, store, payload) {
     const runtimeWorldInfo = buildRuntimeWorldInfoFromPayload(payload);
     const forceWorldInfoResimulate = Boolean(payload?.forceWorldInfoResimulate);
     const worldInfoMessages = Array.isArray(payload?.coreChat) ? payload.coreChat : [];
-    // Recall-side always-inject set is horizon-adjusted (seqCutoffFrom) but
-    // NOT window-adjusted (seqWindowFrom) — see computeRecallAlwaysInjectOptions.
+    // Recall-side always-inject set is horizon-adjusted (seqCutoffFrom)
+    // via computeRecallAlwaysInjectOptions.
     const alwaysInjectNodes = collectAlwaysInjectNodes(
         store,
         settings,
@@ -7987,11 +7894,7 @@ async function runLLMDrivenRecall(context, store, payload) {
         computeRecallAlwaysInjectOptions(store, settings),
     );
     const latestSeqIndex = getLatestSeqIndex(store);
-    const excludeMessages = Math.max(0, Number(settings.recentRawTurns ?? defaultSettings.recentRawTurns));
-    const rootCandidates = collectRootCandidates(store, settings, queryBundle, alwaysInjectNodes, context, {
-        latestSeqIndex,
-        excludeMessages,
-    });
+    const rootCandidates = collectRootCandidates(store, settings, queryBundle, alwaysInjectNodes, context);
     const maxIterations = Math.max(2, Math.min(6, Number(settings.recallMaxIterations || 3)));
     const trace = [];
     const alwaysInjectIds = alwaysInjectNodes.map(node => String(node?.id || '')).filter(Boolean);
@@ -8002,7 +7905,6 @@ async function runLLMDrivenRecall(context, store, payload) {
         trace.push({
             step: 'skip_recall_route_no_candidates',
             latest_seq: latestSeqIndex,
-            exclude_messages: excludeMessages,
             always_inject_count: alwaysInjectNodes.length,
         });
         if (alwaysInjectNodes.length > 0) {
@@ -8154,25 +8056,10 @@ async function runLLMDrivenRecall(context, store, payload) {
         });
     }
 
-    const excludedNodeIds = [];
-    const filteredSelectedNodes = selectedNodes.filter((node) => {
-        const excluded = isNodeInRecentExcludeWindow(node, latestSeqIndex, excludeMessages);
-        if (excluded && node?.id) {
-            excludedNodeIds.push(node.id);
-        }
-        return !excluded;
-    }).sort(compareNodesByTimeline);
-    if (excludeMessages > 0 && excludedNodeIds.length > 0) {
-        trace.push({
-            step: 'exclude_recent_window',
-            exclude_messages: excludeMessages,
-            latest_seq: latestSeqIndex,
-            excluded_node_ids: excludedNodeIds,
-        });
-    }
+    const sortedSelectedNodes = selectedNodes.slice().sort(compareNodesByTimeline);
 
     return {
-        selectedNodes: filteredSelectedNodes,
+        selectedNodes: sortedSelectedNodes,
         alwaysInjectNodes,
         query,
         trace,
@@ -8224,7 +8111,6 @@ async function rebuildStoreFromCurrentChat(context, { abortSignal = null, onBatc
                 { syncPersistentProjection: true, floor: seqToFloor(context, batchEndSeq) },
             );
         },
-        rebuildCreateOnly: true,
     });
     const latestSeq = Math.max(0, Number(rebuilt?.lastExtractionDebug?.latestSeq || 0));
     if (!extracted && latestSeq > 0 && String(rebuilt?.lastExtractionDebug?.reason || '') !== 'no_graph_changes') {
@@ -8509,20 +8395,11 @@ async function collectRecallSelection(context, store, payload, settings, {
         const rerankProfile = useRerank ? getRerankProfileFromSettings(settings) : null;
         const { perTypeK, defaultPerTypeK } = buildRagPerTypeQuotas(context, settings);
 
-        // Nodes already covered by persistent injection or raw dialogue must
-        // not consume per-type quota slots. Build the exclusion set before
-        // retrieval so `runRagRecall` filters it out ahead of bucketing.
+        // Nodes already covered by persistent injection must not consume
+        // per-type quota slots. Build the exclusion set before retrieval so
+        // `runRagRecall` filters it out ahead of bucketing.
         const alwaysInjectSet = new Set(alwaysInjectNodes.map(n => n?.id).filter(Boolean));
-        const latestSeqIndex = getLatestSeqIndex(store);
-        const excludeMessages = Math.max(0, Number(settings.recentRawTurns ?? defaultSettings.recentRawTurns));
         const excludeNodeIds = new Set(alwaysInjectSet);
-        if (excludeMessages > 0) {
-            for (const node of Object.values(store.nodes || {})) {
-                if (isNodeInRecentExcludeWindow(node, latestSeqIndex, excludeMessages)) {
-                    excludeNodeIds.add(node.id);
-                }
-            }
-        }
 
         const ragResult = await runRagRecall(store, queryText, chatKey, settings, {
             maxResults: Number(settings.hybridMaxResults) || 15,
@@ -8555,7 +8432,6 @@ async function collectRecallSelection(context, store, payload, settings, {
             selectedNodes = ragResult.candidates
                 .map(c => store.nodes?.[c.nodeId])
                 .filter(node => node && !node.archived && !alwaysInjectSet.has(node.id))
-                .filter(node => !isNodeInRecentExcludeWindow(node, latestSeqIndex, excludeMessages))
                 .sort(compareNodesByTimeline);
 
             // Structured recall diagnostic. Emits one row per RAG recall so users
@@ -8564,7 +8440,7 @@ async function collectRecallSelection(context, store, payload, settings, {
             // small — actual candidate lists are already in `store.lastRecallTrace`.
             // Stage counts:
             //   vector_hits              → returned by the embedding backend
-            //   vector.excludedBeforeBucketing → always-inject / recent-window hits removed before quotas
+            //   vector.excludedBeforeBucketing → always-inject hits removed before quotas
             //   rag_candidates           → after per-type bucketing + optional rerank + maxResults trim
             //   selected                 → after the post-retrieval safety-net filters (normally 0 dropped)
             try {
@@ -8576,11 +8452,6 @@ async function collectRecallSelection(context, store, payload, settings, {
                 const droppedAlwaysInject = ragResult.candidates.filter((c) => {
                     const n = store.nodes?.[c.nodeId];
                     return n && alwaysInjectSet.has(n.id);
-                }).length;
-                const droppedRecentWindow = ragResult.candidates.filter((c) => {
-                    const n = store.nodes?.[c.nodeId];
-                    return n && !alwaysInjectSet.has(n.id)
-                        && isNodeInRecentExcludeWindow(n, latestSeqIndex, excludeMessages);
                 }).length;
                 const droppedArchivedOrMissing = ragResult.candidates.filter((c) => {
                     const n = store.nodes?.[c.nodeId];
@@ -8616,11 +8487,9 @@ async function collectRecallSelection(context, store, payload, settings, {
                     dropped: {
                         archivedOrMissing: droppedArchivedOrMissing,
                         alwaysInjectOverlap: droppedAlwaysInject,
-                        recentTurnsWindow: droppedRecentWindow,
                     },
                     selected: {
                         count: selectedNodes.length,
-                        recentTurnsWindowSize: excludeMessages,
                         alwaysInjectSetSize: alwaysInjectSet.size,
                     },
                     skipReasons: ragResult.meta?.skipReasons || [],
@@ -9741,7 +9610,6 @@ const MEMORY_SETTING_RULES = {
     extractPresetName: plainPreset,
     requestApiPresetName: plainPreset,
     requestLlmPresetName: plainPreset,
-    updateEvery: { read: (v) => Math.max(1, Math.floor(Number(v) || defaultSettings.updateEvery)) },
 };
 
 /** Writes one drawer-level setting with the side effects of its native control. */
@@ -9755,20 +9623,6 @@ export function setMemorySetting(key, value) {
     rule.after?.(settings);
     saveSettingsDebounced();
     return settings[key];
-}
-
-function withAdvancedPromptDefaults(source) {
-    return {
-        ...source,
-        extractTemplate: source.extractTemplate || DEFAULT_EXTRACT_TEMPLATE,
-        extractEdgeRules: source.extractEdgeRules || DEFAULT_EXTRACT_EDGE_RULES,
-        extractCrawlSystemPrompt: source.extractCrawlSystemPrompt || DEFAULT_CRAWL_SYSTEM_PROMPT,
-        recallRouteSystemPrompt: source.recallRouteSystemPrompt || DEFAULT_RECALL_ROUTE_SYSTEM_PROMPT,
-        recallFinalizeSystemPrompt: source.recallFinalizeSystemPrompt || DEFAULT_RECALL_FINALIZE_SYSTEM_PROMPT,
-        ragRewriteSystemPrompt: source.ragRewriteSystemPrompt || DEFAULT_RAG_REWRITE_SYSTEM_PROMPT,
-        graphIterSystemPrompt: source.graphIterSystemPrompt || DEFAULT_GRAPH_ITER_SYSTEM_PROMPT,
-        configIterSystemPrompt: source.configIterSystemPrompt || DEFAULT_CONFIG_ITER_SYSTEM_PROMPT,
-    };
 }
 
 /** Everything the settings page shows: values, choices and the advanced scope. */
@@ -9786,8 +9640,8 @@ export function getMemorySettingsView(context) {
             compressibleTypes: getCompressibleTypeSpecs(getEffectiveSettings(context, settings), context),
         },
         advanced: {
-            values: withAdvancedPromptDefaults(info.settings),
-            defaults: withAdvancedPromptDefaults(normalizeAdvancedSettings(defaultSettings, defaultSettings)),
+            values: info.settings,
+            defaults: normalizeAdvancedSettings(defaultSettings, defaultSettings),
             scope: info.scope,
             hasAvatar: info.hasAvatar,
             hasOverride: info.hasOverride,
@@ -10122,16 +9976,7 @@ export async function runRecallDebug(context, query = '') {
             computeRecallAlwaysInjectOptions(store, effectiveSettings),
         );
         const alwaysInjectSet = new Set(alwaysInjectNodes.map(n => n?.id).filter(Boolean));
-        const latestSeqIndex = getLatestSeqIndex(store);
-        const excludeMessages = Math.max(0, Number(effectiveSettings.recentRawTurns ?? defaultSettings.recentRawTurns));
         const excludeNodeIds = new Set(alwaysInjectSet);
-        if (excludeMessages > 0) {
-            for (const node of Object.values(store.nodes || {})) {
-                if (isNodeInRecentExcludeWindow(node, latestSeqIndex, excludeMessages)) {
-                    excludeNodeIds.add(node.id);
-                }
-            }
-        }
 
         const ragResult = await runRagRecall(store, queryText, chatKey, effectiveSettings, {
             maxResults: Number(effectiveSettings.hybridMaxResults) || 15,
@@ -10148,7 +9993,6 @@ export async function runRecallDebug(context, query = '') {
         selectedNodes = ragResult.candidates
             .map(c => store.nodes?.[c.nodeId])
             .filter(node => node && !node.archived && !alwaysInjectSet.has(node.id))
-            .filter(node => !isNodeInRecentExcludeWindow(node, latestSeqIndex, excludeMessages))
             .sort(compareNodesByTimeline);
 
         trace = [{
@@ -10860,7 +10704,25 @@ export function _setPersistentDrainHookForTest(hook) {
 }
 export { buildRoleSplitChatMessages as _buildRoleSplitChatMessagesForTest };
 
-jQuery(() => {
+async function initializeCharacterPromptDefaults(context) {
+    try {
+        const avatar = getCurrentAvatar(context);
+        const override = avatar ? getCharacterAdvancedOverrideByAvatar(context, avatar) : null;
+        if (!override) return;
+        const migratedPrompts = migrateAdvancedPromptSettings(override, { sparse: true });
+        const migratedWorldInfo = migrateLegacyWorldInfoToggle(override);
+        if (!migratedPrompts && !migratedWorldInfo) return;
+        const patch = migratedWorldInfo
+            ? { set: override, unset: ['includeWorldInfoWithPreset'] }
+            : { set: override };
+        await persistCharacterAdvancedOverridePatch(context, avatar, patch, { requireSaved: true });
+    } catch (error) {
+        console.error(`[${MODULE_NAME}] Character prompt initialization failed`, error);
+        toastr.error(String(error?.message || error), i18n('Failed to initialize character prompt defaults.'));
+    }
+}
+
+jQuery(async () => {
     const context = getContext();
     registerLocaleData();
     import('./lens/index.js')
@@ -10874,6 +10736,7 @@ jQuery(() => {
         normalizeAdvancedSettings,
         getSettings,
     });
+    await initializeCharacterPromptDefaults(context);
     registerMemoryGraphCardBindingSlot(getContext());
     generationVisibleHistoryRegexProvider = getContext().regex.registerManagedRegexProvider(GENERATION_VISIBLE_HISTORY_REGEX_PROVIDER_ID);
     syncGenerationVisibleHistoryRuntimeRegexScripts();
@@ -10898,6 +10761,7 @@ jQuery(() => {
     // early on every chat switch; (b) run an explicit migration for the
     // initial chat before mounting the singleton.
     context.eventSource.on(context.eventTypes.CHAT_CHANGED, async () => {
+        await initializeCharacterPromptDefaults(getContext());
         latestRecallSnapshot = null;
         void ensureMemoryStoreLoaded(getContext()).catch(() => {});
         const runtimeContext = getContext();

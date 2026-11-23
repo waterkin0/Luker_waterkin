@@ -101,10 +101,16 @@ export function mountMemoryLens({ source, container, hostApp = null, opts = null
         focusEntity(id) {
             store.set({ filters: { ...store.get().filters, focusEntityId: id }, view: 'timeline', drawer: '' });
         },
-        locate(id) {
-            const view = views[store.get().view];
-            if (store.get().compact) store.set({ drawer: '' });
-            view.locate?.(id);
+        locate(id, { inGraph = false } = {}) {
+            const targetId = String(id || '');
+            if (!targetId) return;
+            if (store.get().compact && store.get().drawer) store.set({ drawer: '' });
+            const state = store.get();
+            if (!inGraph && state.view !== 'graph' && views[state.view]?.locate?.(targetId)) {
+                return;
+            }
+            if (state.view !== 'graph') store.set({ view: 'graph' });
+            views.graph.locate?.(targetId);
         },
         fitGraph: () => views.graph.fit?.(),
         toggleTheme() {
@@ -182,12 +188,17 @@ export function mountMemoryLens({ source, container, hostApp = null, opts = null
     };
 
     // ----- Layout ---------------------------------------------------------
+    let renderTopbarReady = false;
+    function notifyUnsavedChanged() {
+        if (renderTopbarReady) renderTopbar();
+        hostApp?.refreshBadges?.();
+    }
     const views = {
         graph: createGraphView(app),
         timeline: createTimelineView(app),
         table: createTableView(app),
-        schema: createSchemaView(app, source),
-        settings: createSettingsView(app, source),
+        schema: createSchemaView(app, source, { onDirtyChange: notifyUnsavedChanged }),
+        settings: createSettingsView(app, source, { onDirtyChange: notifyUnsavedChanged }),
     };
     const isFullView = (view) => view === 'schema' || view === 'settings';
     const sidebar = createSidebar(app);
@@ -234,6 +245,7 @@ export function mountMemoryLens({ source, container, hostApp = null, opts = null
     put(root, topbar, body, bottomNav, palette.el, dialog.el, toast);
 
     function renderTopbar() {
+        renderTopbarReady = true;
         const state = store.get();
         titleChat.textContent = model?.chatLabel ? model.chatLabel : '';
         titleChat.hidden = !model?.chatLabel;
@@ -241,11 +253,11 @@ export function mountMemoryLens({ source, container, hostApp = null, opts = null
             { value: 'graph', label: i18n('Graph'), icon: 'graph' },
             { value: 'timeline', label: i18n('Timeline'), icon: 'timeline' },
             { value: 'table', label: i18n('Data table'), icon: 'table' },
-            { value: 'schema', label: i18n('Memory structure'), icon: 'blocks' },
-            { value: 'settings', label: i18n('Settings'), icon: 'gear' },
+            { value: 'schema', label: i18n('Memory structure'), icon: 'blocks', dirty: Boolean(views.schema.isDirty?.()) },
+            { value: 'settings', label: i18n('Settings'), icon: 'gear', dirty: Number(views.settings.dirtyCount?.() || 0) > 0 },
         ], state.view, (value) => store.set({ view: value }), { ariaLabel: i18n('Display'), iconOnlyMobile: true }));
         put(clear(topbarRight),
-            h('button', { type: 'button', class: 'ml-searchbtn', onClick: () => palette.open(), 'aria-label': i18n('Search') },
+            h('button', { type: 'button', class: 'ml-searchbtn', onClick: () => palette.open(), 'aria-label': i18n('Search'), title: i18n('Search nodes, characters, events…') },
                 icon('search', { size: 15 }), h('span', { class: 'ml-searchbtn-text', text: i18n('Search nodes, characters, events…') }), kbd('Mod', 'K')),
             syncDot,
             iconButton('refresh', i18n('Refresh'), () => load({ manual: true }), { className: state.syncing ? 'is-spinning' : '' }),
@@ -413,7 +425,14 @@ export function mountMemoryLens({ source, container, hostApp = null, opts = null
         if (w > 0) return w <= 860;
         return Boolean(compactMql?.matches || hostApp?.isCompact?.());
     };
+    const syncWidthTier = () => {
+        const w = root.clientWidth;
+        if (w <= 0) return;
+        const tier = w <= 1060 ? 'narrow' : (w <= 1300 ? 'mid' : 'wide');
+        if (root.dataset.widthTier !== tier) root.dataset.widthTier = tier;
+    };
     const syncCompact = () => {
+        syncWidthTier();
         const next = computeCompact();
         if (next !== store.get().compact) store.set({ compact: next, drawer: '' });
     };
@@ -423,7 +442,10 @@ export function mountMemoryLens({ source, container, hostApp = null, opts = null
         views.graph.onResize?.();
     }, 120);
     globalThis.addEventListener('resize', onResize);
-    const resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(() => onResize()) : null;
+    const resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
+        syncWidthTier();
+        onResize();
+    }) : null;
     resizeObserver?.observe(root);
 
     function isTypingTarget(target) {
@@ -475,6 +497,7 @@ export function mountMemoryLens({ source, container, hostApp = null, opts = null
 
     // ----- Mount ----------------------------------------------------------
     container.appendChild(root);
+    syncWidthTier();
     const hostThemeTarget = hostApp ? root.closest('[data-theme]') : null;
     const hostThemeObserver = hostThemeTarget && typeof MutationObserver === 'function'
         ? new MutationObserver(() => {
@@ -528,6 +551,7 @@ export function mountMemoryLens({ source, container, hostApp = null, opts = null
             views.schema?.invalidate?.();
             scheduleReload();
         },
+        unsavedCount: () => Number(views.settings.dirtyCount?.() || 0) + (views.schema.isDirty?.() ? 1 : 0),
         destroy,
         reload: () => load({ manual: true }),
         app,

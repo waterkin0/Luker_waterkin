@@ -48,6 +48,7 @@ import {
     ValidationError as AnnouncementValidationError,
 } from '../announcements.js';
 import { ensureDirectory, getConfigFilePath, getConfigValue, normalizeZipEntryPath, reloadConfigCache } from '../util.js';
+import { persistBackupConfig, readBackupConfigState, validateBackupConfigPayload } from '../backup-config.js';
 import {
     installServerPlugin,
     listInstalledServerPlugins,
@@ -512,6 +513,57 @@ router.post('/config/save', requireAdminMiddleware, async (request, response) =>
             return response.status(400).json({ error: error.message });
         }
         console.error('Config save failed:', error);
+        return response.status(500).json({ error: String(error?.message || error) });
+    }
+});
+
+router.post('/backups/config/get', requireAdminMiddleware, async (_request, response) => {
+    try {
+        const configPath = getConfigFilePath();
+        if (!configPath) {
+            return response.status(500).json({ error: 'Config path not initialized' });
+        }
+
+        const state = await readBackupConfigState(configPath);
+        return response.json(state);
+    } catch (error) {
+        console.error('Backup config get failed:', error);
+        return response.status(500).json({ error: String(error?.message || error) });
+    }
+});
+
+router.post('/backups/config/save', requireAdminMiddleware, async (request, response) => {
+    try {
+        const validated = validateBackupConfigPayload(request.body);
+        if (!validated.ok) {
+            return response.status(400).json({ error: validated.error });
+        }
+
+        const configPath = getConfigFilePath();
+        if (!configPath) {
+            return response.status(500).json({ error: 'Config path not initialized' });
+        }
+
+        const result = await persistBackupConfig({
+            configPath,
+            safetyCheck: validateConfigSafety,
+            config: validated.value,
+        });
+        if (!result.ok) {
+            if (Array.isArray(result.codes) && result.codes.length > 0) {
+                return response.status(400).json({ error: result.error, codes: result.codes });
+            }
+            return response.status(500).json({ error: result.error });
+        }
+
+        reloadConfigCache();
+        const state = await readBackupConfigState(configPath);
+        return response.json({
+            ok: true,
+            ...state,
+        });
+    } catch (error) {
+        console.error('Backup config save failed:', error);
         return response.status(500).json({ error: String(error?.message || error) });
     }
 });
@@ -1074,10 +1126,12 @@ router.post('/announcements/delete', requireAdminMiddleware, async (request, res
 // they pick up `requireAdminMiddleware` automatically (same pattern as the
 // existing /storage/* user-account endpoints above).
 //
-// Concurrency model: `_migrationState` retains the running or failed attempt
-// so a matching target can resume. `_migrationActive` separately indicates
-// whether a migration HTTP request is currently executing. The migration
-// itself is synchronous from the HTTP caller's perspective — we don't return
+// Concurrency model: a module-level `_migrationState` object holds resume
+// state for the most recent attempt (null before the first run and after a
+// successful swap); `_migrationActive` says whether a request is executing
+// right now. The on-disk migration lock blocks overlapping migrations whose
+// target fingerprint differs. The migration itself is synchronous from the
+// HTTP caller's perspective — we don't return
 // until the per-user copy + verify pass is done (no SSE / progress stream).
 // The endpoint flips the global
 // read-only flag via setReadOnly() for the duration; the storage error
@@ -1330,6 +1384,7 @@ router.post('/storage/migrate', requireAdminMiddleware, async (request, response
     // 409 return) and stopped in the matching `finally` below.
     let heartbeat = null;
     let destEngine;
+    // Report an active migration during setup and until the lock is released.
     _migrationActive = true;
     try {
         heartbeat = startHeartbeat({ dataRoot, holderId: lockHolderId });
@@ -1501,10 +1556,16 @@ router.post('/storage/migrate/reset', requireAdminMiddleware, async (request, re
             message: 'pass { confirm: true } to reset in-memory migration state',
         });
     }
-    if (_migrationActive || _sqliteChatUpgrade?.running) {
+    if (_migrationActive) {
+        return response.status(409).send({
+            error: 'migration_in_progress',
+            message: 'a migration is currently running; wait for it to finish before resetting',
+        });
+    }
+    if (_sqliteChatUpgrade?.running) {
         return response.status(409).send({
             error: 'migration_running',
-            message: 'cannot reset migration state while a migration is running',
+            message: 'Wait for SQLite chat conversion to finish before resetting migration state',
         });
     }
     _migrationState = null;

@@ -18,6 +18,7 @@ import { createPresetTarget } from '../../public/scripts/workbench/targets/prese
 import { isCpaSkillTool } from '../../public/scripts/workbench/targets/preset-tools.js';
 import { initWorkbench, resetWorkbenchForTest } from '../../public/scripts/workbench/index.js';
 import { getIterateTargets } from '../../public/scripts/workbench/registry.js';
+import { buildBaseSystemPrompt, buildOrchestratorOptimizeModeBlock, buildJailbreakOnlyModeBlock } from '../../public/scripts/workbench/targets/preset-prompts.js';
 
 const clone = (v) => (v == null ? v : JSON.parse(JSON.stringify(v)));
 
@@ -37,7 +38,15 @@ function createMockPresetCtx({
     let currentName = selectedName;
 
     const ctx = {
-        extensionSettings: clone(extensionSettings),
+        extensionSettings: {
+            ...clone(extensionSettings),
+            completion_preset_assistant: {
+                iterBaseSystemPrompt: buildBaseSystemPrompt(),
+                iterModePromptOrchestratorOptimize: buildOrchestratorOptimizeModeBlock(),
+                iterModePromptJailbreakOnly: buildJailbreakOnlyModeBlock(),
+                ...clone(extensionSettings.completion_preset_assistant || {}),
+            },
+        },
         openai: {
             stripPresetConnectionFields: (body) => {
                 const copy = clone(body);
@@ -268,6 +277,22 @@ describe('preset adapter: empty and multi-group prompt_order', () => {
 });
 
 describe('platform preset target (controls, modes, reference, proposal-bus, custom prompts)', () => {
+    test('applyLaunch preselects the requested edit mode', () => {
+        const liveBody = {
+            temperature: 0.7,
+            prompts: [{ identifier: 'main', name: 'Main', role: 'system', content: 'Original main' }],
+            prompt_order: [{ character_id: 100001, order: [{ identifier: 'main', enabled: true }] }],
+        };
+        const { ctx } = createMockPresetCtx({
+            selectedName: 'LivePreset',
+            presets: { LivePreset: liveBody },
+        });
+        const target = createPresetTarget({ getContext: () => ctx });
+        target.applyLaunch({ presetMode: 'jailbreak-only' });
+        const controls = target.renderControls({ live: liveBody, scope: 'preset', settings: {}, onReload: () => {} });
+        expect(controls.querySelector('[data-wb-preset-control="mode"]').value).toBe('jailbreak-only');
+    });
+
     test('renderControls switches CPA mode and reference preset, updating prompt, active tool catalog, and runCpaReadTool reference injection', async () => {
         const liveBody = {
             temperature: 0.7,

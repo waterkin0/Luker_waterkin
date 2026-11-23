@@ -1071,6 +1071,31 @@ export async function requestSaveRuntimeConfig(content) {
 }
 
 /**
+ * Reads backup settings from config.yaml along with active env overrides.
+ * @returns {Promise<{fileConfig: any, effectiveConfig: any, envOverrides: Record<string, {envKey: string, value: boolean|number}>}>}
+ */
+export async function fetchBackupConfig() {
+    const response = await postUserApi('/api/users/backups/config/get');
+    return response.json();
+}
+
+/**
+ * Saves backup settings to config.yaml and applies them live.
+ * @param {any} config Backup config payload
+ * @returns {Promise<{ok: boolean, fileConfig: any, effectiveConfig: any, envOverrides: Record<string, {envKey: string, value: boolean|number}>}>}
+ */
+export async function requestSaveBackupConfig(config) {
+    try {
+        const response = await postUserApi('/api/users/backups/config/save', config);
+        return response.json();
+    } catch (error) {
+        const localized = localizeConfigValidationCodes(error.data?.codes);
+        if (localized) error.message = localized;
+        throw error;
+    }
+}
+
+/**
  * Lists the installed server plugins.
  * @returns {Promise<{ok: boolean, enabled: boolean, pluginsPath: string, plugins: Array<any>}>} Plugins
  */
@@ -1237,12 +1262,17 @@ export async function triggerStorageBackendMigration(targetMode, dbCreds = {}) {
 }
 
 /**
- * Clears a retained migration state so an administrator can start with a new target.
- * @returns {Promise<any>} Reset result
+ * Clears the migration resume state retained after a failed run.
+ * @returns {Promise<{ok: boolean, status: number, data: any}>} The server's report
  */
-export async function resetStorageBackendMigration() {
-    const response = await postUserApi('/api/users/storage/migrate/reset', { confirm: true });
-    return response.json();
+export async function requestStorageMigrationReset() {
+    const response = await fetch('/api/users/storage/migrate/reset', {
+        method: 'POST',
+        headers: getRequestHeaders(),
+        body: JSON.stringify({ confirm: true }),
+    });
+    const data = await response.json().catch(() => ({}));
+    return { ok: response.ok, status: response.status, data };
 }
 
 /**
