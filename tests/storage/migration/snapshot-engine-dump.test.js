@@ -80,7 +80,7 @@ describe.each(CONTRACT_HARNESSES)('snapshotUser engine dump on $name', ({ make }
             const meta = JSON.parse(fs.readFileSync(path.join(backupPath, '_engine_meta.json'), 'utf8'));
             expect(meta.engineKind).toBe(h.kind);
             expect(meta.handle).toBe(h.handle);
-            expect(meta.schemaVersion).toBe(h.kind === 'sqlite' ? 2 : 1);
+            expect(meta.schemaVersion).toBe(2);
             expect(typeof meta.createdAt).toBe('string');
         }
     });

@@ -1,8 +1,9 @@
 import { Readable } from 'node:stream';
-import { StringDecoder } from 'node:string_decoder';
 import pg from 'pg';
 import { PgTransaction } from './postgres-engine-transaction.js';
-import { initSchema } from './postgres-schema.js';
+import { CURRENT_SCHEMA_VERSION, initSchema } from './postgres-schema.js';
+import { dumpSqlChatMessages, postgresChatQuery } from './sql-chat-messages.js';
+import { USER_DELETE_TABLES, replayUserDump } from './sql-user-restore.js';
 import { withRetry } from '../retry.js';
 import { logEngineError } from '../engine-logger.js';
 
@@ -28,7 +29,8 @@ const DUMP_TABLES = Object.freeze([
     { name: 'worlds', cols: ['handle', 'name', 'doc', 'updated_at'] },
     { name: 'presets', cols: ['handle', 'dir_key', 'name', 'doc', 'updated_at'] },
     { name: 'preset_states', cols: ['handle', 'dir_key', 'name', 'namespace', 'doc'] },
-    { name: 'chats', cols: ['handle', 'char_dir', 'name', 'is_group', 'group_id', 'doc', 'updated_at', 'created_at'] },
+    { name: 'chats', cols: ['handle', 'char_dir', 'name', 'is_group', 'group_id', 'doc', 'updated_at', 'created_at', 'message_storage', 'message_bytes'] },
+    { name: 'chat_messages', cols: ['handle', 'char_dir', 'name', 'is_group', 'group_id', 'position', 'doc', 'gen_hash'] },
     { name: 'chat_states', cols: ['handle', 'char_dir', 'name', 'is_group', 'group_id', 'namespace', 'doc'] },
 ]);
 
@@ -57,6 +59,7 @@ function normalizeDumpValue(v) {
 pg.types.setTypeParser(20, (val) => (val === null ? null : Number(val)));
 
 export class PgEngine {
+    getSchemaVersion() { return CURRENT_SCHEMA_VERSION; }
     constructor({
         url,
         poolSize = 10,
@@ -161,12 +164,7 @@ export class PgEngine {
                 try {
                     await client.query('BEGIN');
                     try {
-                        for (const table of [
-                            'chat_states', 'preset_states',
-                            'chats', 'presets', 'worlds',
-                            'named_docs', 'groups_table',
-                            'settings', 'stats',
-                        ]) {
+                        for (const table of USER_DELETE_TABLES) {
                             await client.query(`DELETE FROM ${table} WHERE handle = $1`, [handle]);
                         }
                         await client.query('COMMIT');
@@ -217,20 +215,21 @@ export class PgEngine {
         async function* generate() {
             const client = await self._pool.connect();
             try {
+                await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+                const query = postgresChatQuery(client);
                 for (const t of DUMP_TABLES) {
                     const colsCsv = t.cols.join(', ');
                     const placeholders = t.cols.map((_, i) => `$${i + 1}`).join(', ');
                     const sqlText = `INSERT INTO ${t.name} (${colsCsv}) VALUES (${placeholders})`;
-                    const { rows } = await client.query(
-                        `SELECT ${colsCsv} FROM ${t.name} WHERE handle = $1`,
-                        [handle],
-                    );
-                    for (const row of rows) {
+                    const rows = t.name === 'chat_messages' ? dumpSqlChatMessages(query, handle)
+                        : await query(`SELECT ${colsCsv} FROM ${t.name} WHERE handle=?`, [handle]);
+                    for await (const row of rows) {
                         const params = t.cols.map((c) => normalizeDumpValue(row[c]));
                         yield JSON.stringify({ sql: sqlText, params }) + '\n';
                     }
                 }
             } finally {
+                await client.query('ROLLBACK').catch(() => {});
                 client.release();
             }
         }
@@ -238,74 +237,22 @@ export class PgEngine {
         return Readable.from(generate());
     }
 
-    /**
-     * postgres restore wipes the handle (idempotent — calls
-     * `deleteUser` which is itself retry-wrapped) then replays the incoming
-     * `{sql, params}` lines inside ONE transaction. A failed line rolls back
-     * the whole restore so the user's slot is either fully restored or
-     * unchanged — never half-applied.
-     *
-     * The wipe runs in its own transaction BEFORE the restore transaction
-     * begins; if the restore later fails, the user is left wiped (not
-     * mid-restored). The restore is idempotent: re-
-     * issuing the same restore from a good dump converges.
-     *
-     * Stream parsing buffers across chunk boundaries — `for await` chunks
-     * arrive at arbitrary byte boundaries so a record split across two
-     * chunks would JSON.parse-fail without the buffer. Critically, the
-     * chunk boundary may also fall MID multi-byte UTF-8 sequence (CJK
-     * chars are 3 bytes, emoji 4), and `chunk.toString('utf8')` on a
-     * partial sequence emits U+FFFD replacement chars in both this chunk
-     * and the next — silent mojibake in restored chat content. We use
-     * `StringDecoder` to buffer incomplete sequences internally so the
-     * decoded text round-trips byte-for-byte regardless of where yauzl
-     * splits the dump. The retry wrapper is for transient pool/connection
-     * failures during the COMMIT itself; a malformed dump line throws
-     * synchronously inside the retry body and surfaces immediately.
-     * @param {string} handle
-     * @param {import('node:stream').Readable} stream
-     */
+    // Replay is single-use. Keep the delete and inserts in one transaction so
+    // a failed restore can be retried from a fresh stream without losing data.
     async restoreUser(handle, stream) {
         await this._ensureSchema();
-        await this.deleteUser(handle);
-
+        const client = await this._pool.connect();
         try {
-            await withRetry(async () => {
-                const client = await this._pool.connect();
-                try {
-                    await client.query('BEGIN');
-                    try {
-                        const decoder = new StringDecoder('utf8');
-                        let buf = '';
-                        for await (const chunk of stream) {
-                            buf += decoder.write(chunk);
-                            let nl;
-                            while ((nl = buf.indexOf('\n')) >= 0) {
-                                const line = buf.slice(0, nl).trim();
-                                buf = buf.slice(nl + 1);
-                                if (!line) continue;
-                                const { sql, params } = JSON.parse(line);
-                                await client.query(sql, params);
-                            }
-                        }
-                        buf += decoder.end();
-                        const tail = buf.trim();
-                        if (tail) {
-                            const { sql, params } = JSON.parse(tail);
-                            await client.query(sql, params);
-                        }
-                        await client.query('COMMIT');
-                    } catch (err) {
-                        try { await client.query('ROLLBACK'); } catch { /* best-effort */ }
-                        throw err;
-                    }
-                } finally {
-                    client.release();
-                }
-            }, { retries: this._retries.transient });
+            await client.query('BEGIN');
+            for (const table of USER_DELETE_TABLES) await client.query(`DELETE FROM ${table} WHERE handle = $1`, [handle]);
+            await replayUserDump(stream, (sql, params) => client.query(sql, params));
+            await client.query('COMMIT');
         } catch (err) {
+            await client.query('ROLLBACK').catch(() => {});
             logEngineError(this.kind, 'restore-user', handle, err);
             throw err;
+        } finally {
+            client.release();
         }
     }
 }

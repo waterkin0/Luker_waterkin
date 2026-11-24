@@ -14,11 +14,11 @@ describeMysql('MysqlEngine schema bootstrap', () => {
         if (harness) await harness.cleanup();
     });
 
-    test('CURRENT_SCHEMA_VERSION is 1', () => {
-        expect(CURRENT_SCHEMA_VERSION).toBe(1);
+    test('CURRENT_SCHEMA_VERSION is 2', () => {
+        expect(CURRENT_SCHEMA_VERSION).toBe(2);
     });
 
-    test('all expected tables exist (9 storage + _storage_meta)', async () => {
+    test('all expected tables exist (10 storage + _storage_meta)', async () => {
         const [rows] = await harness.engine._pool.query(
             'SELECT TABLE_NAME FROM information_schema.TABLES ' +
             'WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME',
@@ -26,12 +26,10 @@ describeMysql('MysqlEngine schema bootstrap', () => {
         const names = rows.map(r => r.TABLE_NAME);
         expect(names).toEqual(expect.arrayContaining([
             '_storage_meta',
-            'chats', 'chat_states', 'settings', 'presets', 'preset_states',
+            'chats', 'chat_messages', 'chat_states', 'settings', 'presets', 'preset_states',
             'worlds', 'named_docs', 'groups_table', 'stats',
         ]));
-        // Storage tables (9: chats, chat_states, settings, presets,
-        // preset_states, worlds, named_docs, groups_table, stats) + meta = 10.
-        expect(names.length).toBe(10);
+        expect(names.length).toBe(11);
     });
 
     test('chats.integrity is a STORED GENERATED column on JSON_UNQUOTE(JSON_EXTRACT(...))', async () => {
@@ -69,22 +67,29 @@ describeMysql('MysqlEngine schema bootstrap', () => {
         expect(rows[0].integrity).toBe('abc-123');
     });
 
-    test('_storage_meta.schema_version reads "1" after initSchema', async () => {
+    test('_storage_meta.schema_version reads "2" after initSchema', async () => {
         const [rows] = await harness.engine._pool.query(
             'SELECT value FROM _storage_meta WHERE `key` = \'schema_version\'',
         );
         expect(rows.length).toBe(1);
-        expect(rows[0].value).toBe('1');
+        expect(rows[0].value).toBe('2');
     });
 
     test('initSchema is idempotent — second call is a no-op', async () => {
         // First call already ran via ping. Second direct call must not throw.
         await expect(initSchema(harness.engine._pool)).resolves.toBeUndefined();
-        // And the version row stays at 1 (not duplicated, not bumped).
+        // And the version row stays at 2 (not duplicated, not bumped).
         const [rows] = await harness.engine._pool.query(
             'SELECT value FROM _storage_meta WHERE `key` = \'schema_version\'',
         );
         expect(rows.length).toBe(1);
-        expect(rows[0].value).toBe('1');
+        expect(rows[0].value).toBe('2');
+    });
+
+    test('v2 bootstrap resumes after DDL landed without the version update', async () => {
+        await harness.engine._pool.query('UPDATE _storage_meta SET value=? WHERE `key`=?', ['1', 'schema_version']);
+        await expect(initSchema(harness.engine._pool)).resolves.toBeUndefined();
+        const [[row]] = await harness.engine._pool.query('SELECT value FROM _storage_meta WHERE `key`=?', ['schema_version']);
+        expect(row.value).toBe('2');
     });
 });

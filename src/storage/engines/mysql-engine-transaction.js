@@ -3,6 +3,7 @@ import { assertSafeRepoNameShape } from '../name-validation.js';
 import { normalizeLookupText } from '../../util.js';
 import { chatHeaderWithIntegrity, chatLocation, parseChatDocument, parseChatJson } from './chat-record.js';
 import { registerSqlChatMove } from './chat-move.js';
+import { prepareSqlChatMessages } from './sql-chat-messages.js';
 import { toSqlJsonPath } from './json-field-path.js';
 
 // MysqlTransaction — mysql2/promise port of SqliteTransaction. Same handler
@@ -49,7 +50,7 @@ export class MysqlTransaction {
         if (key.kind === 'chat' && expectedIntegrity === null) {
             return { updated: await this._h('chat', 'putResourceIfMatch').put(key, record, { ifAbsent: true }) };
         }
-        const existing = await this.getResource(key);
+        const existing = key.kind === 'chat' ? await this.getChatVersion(key) : await this.getResource(key);
         if (expectedIntegrity === null) {
             if (existing !== null) return { updated: false };
         } else {
@@ -97,61 +98,77 @@ function chatKeyToParams(key) {
 export function registerChatHandler(tx) {
     const conn = tx._conn;
 
-    async function readRow(p, { lock = false } = {}) {
-        const [rows] = await conn.execute(
-            `SELECT CAST(doc AS CHAR) AS doc, integrity, updated_at, created_at
-             FROM chats WHERE handle=? AND char_dir=? AND name=? AND is_group=? AND group_id=?${lock ? ' FOR UPDATE' : ''}`,
-            [p.handle, p.char_dir, p.name, p.is_group, p.group_id],
-        );
-        return rows[0] || null;
+    const query = async (sql, args) => (await conn.execute(sql, args))[0];
+    // Locking reads see the same revision as the locked parent even when
+    // another operation on this connection already opened an MVCC snapshot.
+    const messages = prepareSqlChatMessages(query, { mysql: true, lockingReads: true });
+    const params = key => Object.values(chatKeyToParams(key));
+    const where = 'handle=? AND char_dir=? AND name=? AND is_group=? AND group_id=?';
+
+    async function readRow(key, columns, lock = 'FOR SHARE') {
+        const [row] = await query('SELECT ' + columns + ' FROM chats WHERE ' + where + ' ' + lock, params(key));
+        return row ?? null;
     }
 
-    tx._handlers.set('chat', {
+    const versionFields = 'integrity, updated_at, created_at, message_storage, message_bytes';
+    const documentFields = 'CAST(doc AS CHAR) AS doc, ' + versionFields;
+    tx.getChatVersion = async key => {
+        const row = await readRow(key, versionFields, 'FOR UPDATE');
+        return row ? { integrity: row.integrity ?? '', createdAt: row.created_at } : null;
+    };
+    tx.getRowChat = async (key, { write = false } = {}) => {
+        const row = await readRow(key, 'CASE WHEN message_storage=1 THEN CAST(doc AS CHAR) END AS doc, ' + versionFields,
+            write ? 'FOR UPDATE' : 'FOR SHARE');
+        return Number(row?.message_storage) === 1 ? messages.read(params(key), key, row) : null;
+    };
+
+    tx.readChatRows = async (key, { write = false } = {}) => {
+        const row = await readRow(key, 'CAST(JSON_EXTRACT(doc, \'$.header\') AS CHAR) AS header, CASE WHEN JSON_TYPE(JSON_EXTRACT(doc, \'$.body\'))=\'ARRAY\' THEN JSON_LENGTH(doc, \'$.body\') END AS message_count, ' + versionFields,
+            write ? 'FOR UPDATE' : 'FOR SHARE');
+        return messages.stream(params(key), key, row);
+    };
+
+    const chatHandler = {
         async get(key) {
-            const p = chatKeyToParams(key);
-            const row = await readRow(p);
+            const row = await readRow(key, documentFields);
             if (!row) return null;
             const parsed = parseChatDocument(row.doc, key);
             return {
                 key,
                 header: parsed.header,
-                body: parsed.body,
+                body: Number(row.message_storage) === 1 ? await messages.readBody(params(key), key) : parsed.body,
                 integrity: row.integrity ?? '',
                 updatedAt: row.updated_at,
                 createdAt: row.created_at,
             };
         },
-        async put(key, record, { ifAbsent = false } = {}) {
+        async put(key, record, { ifAbsent = false, rows } = {}) {
             if (key.isGroup) {
                 assertSafeRepoNameShape(key.groupId ?? key.name, { field: 'chat.groupId' });
             } else {
                 assertSafeRepoNameShape(key.charDir, { field: 'chat.charDir' });
                 assertSafeRepoNameShape(key.name, { field: 'chat.name' });
             }
-            const p = chatKeyToParams(key);
-            const headerWithIntegrity = chatHeaderWithIntegrity(record);
-            const doc = JSON.stringify({ header: headerWithIntegrity, body: record.body });
-            // Preserve existing created_at on upsert; only set fresh on first insert.
-            const existing = await readRow(p);
+            const args = params(key);
+            const existing = await readRow(key, versionFields, 'FOR UPDATE');
+            if (ifAbsent && existing) return false;
+            const storage = rows ? 1 : Number(existing?.message_storage ?? 1);
+            const header = rows ? record.header : chatHeaderWithIntegrity(record);
+            const doc = JSON.stringify({ header, body: storage === 1 ? [] : record.body });
             const now = Date.now();
             const updatedAt = record.updatedAt ?? now;
             const createdAt = record.createdAt ?? existing?.created_at ?? now;
+            const values = [...args, doc, updatedAt, createdAt, storage];
+            const insert = `INSERT INTO chats (handle, char_dir, name, is_group, group_id, doc, updated_at, created_at, message_storage)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`;
             if (ifAbsent) {
-                try {
-                    await conn.execute(`INSERT INTO chats (handle, char_dir, name, is_group, group_id, doc, updated_at, created_at)
-                                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [p.handle, p.char_dir, p.name, p.is_group, p.group_id, doc, updatedAt, createdAt]);
-                    return true;
-                } catch (error) {
-                    if (error.code === 'ER_DUP_ENTRY') return false;
-                    throw error;
-                }
+                if (!await insertOnly(insert, values)) return false;
+            } else {
+                await conn.execute(insert + ' AS new ON DUPLICATE KEY UPDATE doc = new.doc, updated_at = new.updated_at'
+                    + (rows ? ', created_at = new.created_at' : ''), values);
             }
-            await conn.execute(
-                `INSERT INTO chats (handle, char_dir, name, is_group, group_id, doc, updated_at, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?) AS new
-                 ON DUPLICATE KEY UPDATE doc = new.doc, updated_at = new.updated_at`,
-                [p.handle, p.char_dir, p.name, p.is_group, p.group_id, doc, updatedAt, createdAt],
-            );
+            if (storage === 1) await messages.replaceAll(args, key, { header, updatedAt }, rows ?? record.body);
+            if (ifAbsent) return true;
         },
         async delete(key) {
             // FK CASCADE drops chat_states rows automatically when parent row goes.
@@ -201,7 +218,17 @@ export function registerChatHandler(tx) {
             if (typeof filter.limit === 'number') return out.slice(0, filter.limit);
             return out;
         },
-    });
+    };
+    tx._handlers.set('chat', chatHandler);
+    tx.writeChatRows = (key, record, rows) => chatHandler.put(key, record, { rows });
+    tx.convertChatRows = (key, record, rows) => messages.replaceAll(params(key), key, record, rows);
+    tx.listLegacyChatKeys = async handle => {
+        const rows = await query('SELECT char_dir, name, is_group, group_id FROM chats WHERE handle=? AND message_storage=0', [handle]);
+        return rows.map(row => ({
+            kind: 'chat', handle, charDir: row.char_dir, name: row.name, isGroup: !!row.is_group, groupId: row.group_id,
+        }));
+    };
+
 
     // Sidecar tx methods — direct on tx, matching SqliteTransaction surface.
     tx.hasChatResource = async chatKey => {
@@ -278,7 +305,6 @@ export function registerChatHandler(tx) {
         return rows.map((r) => r.namespace);
     };
 
-    const params = key => { const p = chatKeyToParams(key); return [p.handle, p.char_dir, p.name, p.is_group, p.group_id]; };
     const insertOnly = async (sql, values) => {
         try { await conn.execute(sql, values); return true; } catch (error) {
             if (error.code === 'ER_DUP_ENTRY') return false;
@@ -286,11 +312,12 @@ export function registerChatHandler(tx) {
         }
     };
     registerSqlChatMove(tx, {
-        readParent: key => readRow(chatKeyToParams(key), { lock: true }),
+        readParent: key => readRow(key, documentFields, 'FOR UPDATE'),
         readStates: async key => (await conn.execute(`SELECT namespace, CAST(doc AS CHAR) AS doc FROM chat_states
             WHERE handle=? AND char_dir=? AND name=? AND is_group=? AND group_id=? FOR UPDATE`, params(key)))[0],
-        insertParent: (key, row) => insertOnly(`INSERT INTO chats (handle, char_dir, name, is_group, group_id, doc, updated_at, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [...params(key), row.doc, row.updated_at, row.created_at]),
+        insertParent: (key, row) => insertOnly(`INSERT INTO chats (handle, char_dir, name, is_group, group_id, doc, updated_at, created_at, message_storage, message_bytes)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [...params(key), row.doc, row.updated_at, row.created_at, row.message_storage, row.message_bytes]),
+        copyMessages: (source, destination) => messages.copy(params(source), params(destination)),
         insertState: (key, state) => insertOnly(`INSERT INTO chat_states (handle, char_dir, name, is_group, group_id, namespace, doc)
             VALUES (?, ?, ?, ?, ?, ?, ?)`, [...params(key), state.namespace, state.doc]),
         deleteParent: key => conn.execute('DELETE FROM chats WHERE handle=? AND char_dir=? AND name=? AND is_group=? AND group_id=?', params(key)),
@@ -694,7 +721,7 @@ export function registerGroupHandler(tx) {
             [filter.handle],
         );
         const [chatRows] = await conn.execute(
-            `SELECT group_id, updated_at, LENGTH(CAST(doc AS CHAR)) AS doc_len
+            `SELECT group_id, updated_at, OCTET_LENGTH(CAST(doc AS CHAR)) + message_bytes AS doc_len
              FROM chats WHERE handle=? AND is_group=1`,
             [filter.handle],
         );

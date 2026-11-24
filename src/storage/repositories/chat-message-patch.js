@@ -2,7 +2,7 @@ import _ from 'lodash';
 
 // Resolve index-stable patches against individual messages. The caller supplies
 // its existing patch implementation, including its validation and error types.
-export function planMessagePatch(chat, operations, apply) {
+export async function planMessagePatch(chat, operations, apply) {
     const paths = operations.map(op => {
         if (typeof op?.path !== 'string') return null;
         const match = /^\/(0|[1-9]\d*)(\/.*)?$/s.exec(op?.path);
@@ -14,12 +14,12 @@ export function planMessagePatch(chat, operations, apply) {
     if (paths.some(path => path === null)) return null;
 
     const changed = new Map();
-    paths.forEach(({ index, relative }, i) => {
-        const message = changed.has(index) ? changed.get(index) : chat.readMessage(index);
+    for (const [i, { index, relative }] of paths.entries()) {
+        const message = changed.has(index) ? changed.get(index) : await chat.readMessage(index);
         const op = operations[i];
         const [next] = apply([message], [{ ...op, path: relative }]);
         if (!_.isEqual(message, next)) changed.set(index, next);
-    });
+    }
     return { updates: changed };
 }
 

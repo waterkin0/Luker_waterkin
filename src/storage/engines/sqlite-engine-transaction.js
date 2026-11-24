@@ -72,6 +72,14 @@ export function registerChatHandler(tx) {
     const db = tx._db;
     const messages = prepareChatMessages(db);
     const params = key => Object.values(chatKeyToParams(key));
+    function validateChatKey(key) {
+        if (key.isGroup) {
+            assertSafeRepoNameShape(key.groupId ?? key.name, { field: 'chat.groupId' });
+        } else {
+            assertSafeRepoNameShape(key.charDir, { field: 'chat.charDir' });
+            assertSafeRepoNameShape(key.name, { field: 'chat.name' });
+        }
+    }
     const stmt = {
         get: db.prepare(`SELECT doc, integrity, updated_at, created_at, message_storage, message_bytes
                          FROM chats WHERE handle=? AND char_dir=? AND name=? AND is_group=? AND group_id=?`),
@@ -87,6 +95,15 @@ export function registerChatHandler(tx) {
                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             ON CONFLICT(handle, char_dir, name, is_group, group_id) DO NOTHING`),
         updateBytes: db.prepare('UPDATE chats SET message_bytes=? WHERE handle=? AND char_dir=? AND name=? AND is_group=? AND group_id=?'),
+        rowStream: db.prepare(`SELECT doc -> '$.header' AS header, json_type(doc, '$.body') AS body_type,
+                               integrity, updated_at, created_at, message_storage
+                               FROM chats WHERE handle=? AND char_dir=? AND name=? AND is_group=? AND group_id=?`),
+        legacyMessages: db.prepare(`SELECT CAST(m.key AS INTEGER) AS position,
+                                   CASE WHEN m.type IN ('object', 'array') THEN m.value ELSE c.doc -> m.fullkey END AS doc
+                                   FROM chats c CROSS JOIN json_each(c.doc, '$.body') m
+                                   WHERE c.handle=? AND c.char_dir=? AND c.name=? AND c.is_group=? AND c.group_id=?`),
+        finishRowStream: db.prepare(`UPDATE chats SET message_storage=1, message_bytes=?, created_at=?
+                                    WHERE handle=? AND char_dir=? AND name=? AND is_group=? AND group_id=?`),
         del: db.prepare('DELETE FROM chats WHERE handle=? AND char_dir=? AND name=? AND is_group=? AND group_id=?'),
         listByUpdated: db.prepare(`SELECT char_dir, name, is_group, group_id, updated_at, created_at
                                    FROM chats WHERE handle=? ORDER BY updated_at DESC`),
@@ -125,12 +142,7 @@ export function registerChatHandler(tx) {
             };
         },
         put(key, record, { ifAbsent = false } = {}) {
-            if (key.isGroup) {
-                assertSafeRepoNameShape(key.groupId ?? key.name, { field: 'chat.groupId' });
-            } else {
-                assertSafeRepoNameShape(key.charDir, { field: 'chat.charDir' });
-                assertSafeRepoNameShape(key.name, { field: 'chat.name' });
-            }
+            validateChatKey(key);
             const args = params(key);
             const existing = stmt.version.get(...args);
             if (ifAbsent && existing) return false;
@@ -206,6 +218,31 @@ export function registerChatHandler(tx) {
         const args = params(key);
         const row = stmt.rowChat.get(...args);
         return row ? messages.read(args, key, row) : null;
+    };
+    tx.readChatRows = key => {
+        const args = params(key);
+        const row = stmt.rowStream.get(...args);
+        if (!row) return null;
+        const header = parseChatJson(row.header, chatLocation(key));
+        if (!header || typeof header !== 'object' || Array.isArray(header) || row.body_type !== 'array') {
+            throw new Error(`Unreadable chat document at ${chatLocation(key)}: expected an object header and message array`);
+        }
+        return {
+            header,
+            integrity: row.integrity ?? '',
+            updatedAt: row.updated_at,
+            createdAt: row.created_at,
+            storedInRows: row.message_storage === 1,
+            readRows: () => row.message_storage === 1 ? messages.rawMessages(args) : stmt.legacyMessages.iterate(...args),
+        };
+    };
+    tx.writeChatRows = async (key, record, rows) => {
+        validateChatKey(key);
+        const args = params(key);
+        const doc = JSON.stringify({ header: record.header, body: [] });
+        stmt.upsert.run(...args, doc, record.updatedAt, record.createdAt, 1);
+        const bytes = await messages.replaceAllRows(args, rows);
+        stmt.finishRowStream.run(bytes, record.createdAt, ...args);
     };
 
     // Sidecar tx methods — direct on tx, matching FsTransaction surface.

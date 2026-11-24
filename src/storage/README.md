@@ -159,7 +159,7 @@ storage:
 
 ## Schema (SqliteEngine, MysqlEngine, PgEngine)
 
-Each resource kind has its own table. MySQL and PostgreSQL store each chat as one JSON document in `chats.doc`. SQLite schema v2 keeps this format for existing chats and stores new chats as a header in `chats.doc` and one JSON document per message in `chat_messages`. SQLite orders the messages by position within the chat. The Repo still exposes the complete `{ header, body }` document, while appends and edits to individual messages can write individual rows.
+Each resource kind has its own table. In schema v2, SQLite, MySQL, and PostgreSQL store new chats as a header in `chats.doc` and one JSON document per message in `chat_messages`, ordered by position. Existing whole-chat documents stay readable and writable until converted. The Repo still exposes the complete `{ header, body }` document. Appends and edits to individual messages can update individual rows. Migrations between SQL engines copy and verify ordered messages in batches. MySQL imports also check the encoded message size against `max_allowed_packet` and report the chat and position when a single message cannot fit.
 
 `chats` has a `STORED GENERATED COLUMN` (`integrity`) extracted from the doc's `chat_metadata.integrity` so OCC checks can run inside SQL without parsing JSON in JavaScript. This requires SQLite ≥ 3.31. better-sqlite3's bundled SQLite is well past that, so the requirement only bites if you point better-sqlite3 at a system SQLite via custom build.
 
@@ -173,6 +173,17 @@ npm run storage:convert-sqlite-chats -- --source /path/to/luker-storage.sqlite -
 ```
 
 The converter reads a SQLite snapshot including committed WAL data and leaves the original database in place. Allow disk space for the snapshot, its temporary journal, and the converted messages. For a production switch, stop Luker and other writers before taking the final snapshot. Keep the original database and any WAL or SHM files together in your backup, then place the converted file at the original database path and restart Luker on a version that supports schema v2.
+
+### Convert existing MySQL and PostgreSQL chats
+
+Use the migration CLI to inspect and convert a user's existing whole-chat documents. Use `--from postgres` for PostgreSQL, and omit `--handle` to process all Luker users.
+
+```sh
+node scripts/storage-migrate.js --from mysql --convert-chat-messages --handle alice --dry-run
+node scripts/storage-migrate.js --from mysql --convert-chat-messages --handle alice
+```
+
+The conversion backs up the user before writing, then verifies and commits each chat in its own transaction. Rerunning the command skips chats already converted. The backup remains under `<dataRoot>/_storage-migrations/`.
 
 ## What's the same across engines
 
@@ -188,7 +199,7 @@ The converter reads a SQLite snapshot including committed WAL data and leaves th
 - **`preset_states` permissive orphan sidecars** — there is NO FK on `preset_states` in the SQLite schema. This matches FS behavior, where orphan preset sidecars are tolerated (presets are renamed / deleted via separate code paths that don't always run sidecar cleanup atomically). Adding the FK would diverge from FS.
 - **`chat_size` in groups** — `GroupRepo.listWithChatStats` reports an approximate byte size for each member chat.
   - FS uses `fs.statSync(<chat>.jsonl).size` — exact JSONL file size on disk.
-  - SQLite uses the document length plus the stored message bytes for chats in the row format.
+  - SQL engines use the document length plus the stored message bytes for chats in the row format.
   - Numbers differ (the JSON encoding adds field-name overhead vs. JSONL's flatter shape, and FS counts trailing newlines). Both are intended as "rough size indicator" for the UI, not authoritative metrics.
 - **`updatedAt` resolution** —
   - FS reads `fs.statSync(...).mtimeMs` (real OS flush timestamp; reflects when the file system wrote the bytes).
@@ -327,7 +338,7 @@ In db modes (sqlite / mysql / postgres), the resources below live in the engine.
 
 | Resource | Engine tables (mysql / pg / sqlite) | On disk (every mode) |
 |---|---|---|
-| Chat content (header + messages) | `chats` | — |
+| Chat content (header + messages) | `chats`, `chat_messages` | — |
 | Per-chat sidecar state (plugin namespaces) | `chat_states` | — |
 | User settings (UI prefs, persona, etc.) | `settings` | — |
 | Presets (Kobold/OpenAI/NovelAI/textgen, instruct, context, sysprompt, reasoning) | `presets` | — |

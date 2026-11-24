@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import _ from 'lodash';
 import { ConflictError, NotFoundError } from '../errors.js';
 import { assertWritable } from '../read-only-mode.js';
+import { checkChatRows, writeVerifiedChatRows } from '../migration/chat-rows.js';
+import { recordsEqual } from '../migration/equality.js';
 import { applyJsonPatch } from './json-patch.js';
 import { planMessagePatch, replaceChangedMessages } from './chat-message-patch.js';
 
@@ -29,7 +31,7 @@ export class ChatRepo {
         const newIntegrity = randomUUID();
         const now = this._now();
         return this._engine.withTransaction(handle, async (tx) => {
-            const existing = tx.getChatVersion ? tx.getChatVersion(key) : await tx.getResource(key);
+            const existing = await (tx.getChatVersion ? tx.getChatVersion(key) : tx.getResource(key));
             if (expectedIntegrity !== null && expectedIntegrity !== undefined) {
                 if (!existing) throw new NotFoundError('chat', { handle, charDir, name });
                 if (existing.integrity !== expectedIntegrity) {
@@ -62,27 +64,86 @@ export class ChatRepo {
             tx.putResource(key, record));
     }
 
-    // SQLite message edits run under the same write transaction as their
+    async copyChatRowsFrom(sourceRepo, sourceHandle, targetHandle, key, { dryRun = false } = {}) {
+        const supportsRows = engine => ['sqlite', 'mysql', 'postgres'].includes(engine?.kind);
+        if (sourceRepo._engine === this._engine || !supportsRows(sourceRepo._engine) || !supportsRows(this._engine)) return undefined;
+        const sourceKey = sourceRepo._key(sourceHandle, key.charDir, key.name, key);
+        const targetKey = this._key(targetHandle, key.charDir, key.name, key);
+        return sourceRepo._engine.withTransaction(sourceHandle, async sourceTx => {
+            const source = await sourceTx.readChatRows(sourceKey);
+            if (!source) return null;
+            const namespaces = await sourceTx.listChatStateNamespaces(sourceKey);
+            if (dryRun) {
+                await checkChatRows(source, sourceKey);
+                let states = 0;
+                for (const namespace of namespaces) {
+                    if (await sourceTx.getChatState(sourceKey, namespace) != null) states++;
+                }
+                return { states };
+            }
+            assertWritable();
+            return this._engine.withTransaction(targetHandle, async targetTx => {
+                await writeVerifiedChatRows(source, targetKey,
+                    rows => targetTx.writeChatRows(targetKey, source, rows),
+                    () => targetTx.readChatRows(targetKey));
+                let states = 0;
+                for (const namespace of namespaces) {
+                    const value = await sourceTx.getChatState(sourceKey, namespace);
+                    if (value == null) continue;
+                    await targetTx.putChatState(targetKey, namespace, value);
+                    const saved = await targetTx.getChatState(targetKey, namespace);
+                    if (!recordsEqual('chat-state', value, saved)) {
+                        throw new Error(`chat state verify mismatch for ${targetKey.charDir || '(group)'}::${targetKey.name}::${namespace}`);
+                    }
+                    states++;
+                }
+                return { states };
+            });
+        });
+    }
+
+    async convertLegacySqlChats(handle, { dryRun = false } = {}) {
+        const keys = await this._engine.withTransaction(handle, tx => tx.listLegacyChatKeys(handle));
+        let converted = 0;
+        for (const key of keys) {
+            const changed = await this._engine.withTransaction(handle, async tx => {
+                const source = await tx.readChatRows(key, { write: !dryRun });
+                if (!source || source.storedInRows) return false;
+                if (dryRun) await checkChatRows(source, key);
+                else {
+                    assertWritable();
+                    await writeVerifiedChatRows(source, key,
+                        rows => tx.convertChatRows(key, source, rows),
+                        () => tx.readChatRows(key));
+                }
+                return true;
+            });
+            if (changed) converted++;
+        }
+        return converted;
+    }
+
+    // Message-row edits run under the same write transaction as their
     // version check. A null result lets callers use the document path.
     async editRowChat(handle, charDir, name, expectedIntegrity, edit, options = {}, createHeader) {
-        if (this._engine.kind !== 'sqlite') return null;
         const key = this._key(handle, charDir, name, options);
         return this._engine.withTransaction(handle, async tx => {
-            let chat = tx.getRowChat(key);
+            if (!tx.getRowChat) return null;
+            let chat = await tx.getRowChat(key, { write: true });
             let created = false;
-            if (!chat && createHeader && !tx.hasChatResource(key)) {
+            if (!chat && createHeader && !await tx.hasChatResource(key)) {
                 assertWritable();
                 const now = this._now();
-                await tx.putResource(key, { header: createHeader(), body: [], integrity: '', createdAt: now, updatedAt: now });
-                chat = tx.getRowChat(key);
-                created = true;
+                const result = await tx.putResourceIfMatch(key, null, { header: createHeader(), body: [], integrity: '', createdAt: now, updatedAt: now });
+                created = result.updated;
+                chat = await tx.getRowChat(key, { write: true });
             }
             if (!chat) return null;
             if (!created) assertIntegrity(chat, expectedIntegrity);
-            return edit(chat, (header, changes = {}) => {
+            return edit(chat, async (header, changes = {}) => {
                 assertWritable();
                 const integrity = randomUUID();
-                chat.write({ header, integrity, updatedAt: this._now() }, changes);
+                await chat.write({ header, integrity, updatedAt: this._now() }, changes);
                 return integrity;
             }, created);
         });
@@ -94,7 +155,7 @@ export class ChatRepo {
         const newIntegrity = randomUUID();
         const now = this._now();
         return this._engine.withTransaction(handle, async (tx) => {
-            const rowChat = tx.getRowChat?.(key);
+            const rowChat = await tx.getRowChat?.(key, { write: true });
             if (rowChat) {
                 assertIntegrity(rowChat, expectedIntegrity);
                 const seen = new Set();
@@ -103,7 +164,7 @@ export class ChatRepo {
                 for (const message of newMessages) {
                     const id = message?.extra?.gen_id;
                     if (typeof id === 'string' && id.length > 0) {
-                        if (seen.has(id) || rowChat.hasGeneration(id)) {
+                        if (seen.has(id) || await rowChat.hasGeneration(id)) {
                             dedupedGenIds.push(id);
                             continue;
                         }
@@ -111,7 +172,7 @@ export class ChatRepo {
                     }
                     accepted.push(message);
                 }
-                rowChat.write({ header: rowChat.header, integrity: newIntegrity, updatedAt: now }, { append: accepted });
+                await rowChat.write({ header: rowChat.header, integrity: newIntegrity, updatedAt: now }, { append: accepted });
                 return { integrity: newIntegrity, accepted: accepted.length, dedupedGenIds };
             }
             const existing = await tx.getResource(key);
@@ -157,24 +218,24 @@ export class ChatRepo {
         const newIntegrity = randomUUID();
         const now = this._now();
         return this._engine.withTransaction(handle, async (tx) => {
-            const rowChat = tx.getRowChat?.(key);
+            const rowChat = await tx.getRowChat?.(key, { write: true });
             if (rowChat) {
                 assertIntegrity(rowChat, expectedIntegrity);
                 const messageOps = ops.every(op => typeof op?.path === 'string' && op.path.startsWith('/body/'))
                     ? ops.map(op => ({ ...op, path: op.path.slice(5) }))
                     : null;
-                const changes = messageOps && planMessagePatch(rowChat, messageOps, (body, operations) =>
+                const changes = messageOps && await planMessagePatch(rowChat, messageOps, (body, operations) =>
                     applyJsonPatch({ body }, operations.map(op => ({ ...op, path: `/body${op.path}` }))).body);
                 let header = rowChat.header;
                 let updates = changes;
                 if (!updates) {
-                    const body = rowChat.readBody();
+                    const body = await rowChat.readBody();
                     const before = { header, body };
                     const after = applyJsonPatch(before, makeIdempotent(ops, before));
                     header = after.header;
                     updates = replaceChangedMessages(body, after.body);
                 }
-                rowChat.write({ header, integrity: newIntegrity, updatedAt: now }, updates);
+                await rowChat.write({ header, integrity: newIntegrity, updatedAt: now }, updates);
                 return { integrity: newIntegrity };
             }
             const existing = await tx.getResource(key);
@@ -378,11 +439,11 @@ export class ChatRepo {
     async getInfo(handle, charDir, name, { isGroup = false, groupId } = {}) {
         const key = this._key(handle, charDir, name, { isGroup, groupId });
         const chat = await this._engine.withTransaction(handle, async tx => {
-            const row = tx.getRowChat?.(key);
+            const row = await tx.getRowChat?.(key);
             if (!row) return tx.getResource(key);
             return {
                 ...row,
-                lastMessage: row.messageCount ? row.readMessage(row.messageCount - 1) : null,
+                lastMessage: row.messageCount ? await row.readMessage(row.messageCount - 1) : null,
             };
         });
         if (chat == null) return null;
@@ -419,7 +480,7 @@ export class ChatRepo {
         const newIntegrity = randomUUID();
         const now = this._now();
         return this._engine.withTransaction(handle, async (tx) => {
-            const rowChat = tx.getRowChat?.(key);
+            const rowChat = await tx.getRowChat?.(key, { write: true });
             const existing = rowChat ?? await tx.getResource(key);
             if (!existing) throw new NotFoundError('chat', { handle, charDir, name });
             if (expectedIntegrity !== null && expectedIntegrity !== undefined) {
@@ -439,7 +500,7 @@ export class ChatRepo {
                 },
             };
             if (rowChat) {
-                rowChat.write({ header: merged, integrity: newIntegrity, updatedAt: now }, {});
+                await rowChat.write({ header: merged, integrity: newIntegrity, updatedAt: now }, {});
                 return { integrity: newIntegrity };
             }
             await tx.putResource(key, {

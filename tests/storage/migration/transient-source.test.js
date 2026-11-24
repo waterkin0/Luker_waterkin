@@ -281,7 +281,7 @@ describeMysql('materializeTransientSource — mysql', () => {
                     dataRoot,
                     scratchHandle,
                     // Re-use the harness DB as the operator's scratch DB.
-                    scratchCreds: { mysqlUrl: srcHarness.engine._pool?.config?.connectionConfig?.uri || `mysql://root:root@127.0.0.1:53306/${srcHarness.dbName}` },
+                    scratchCreds: { mysqlUrl: srcHarness.url },
                 },
             );
             try {

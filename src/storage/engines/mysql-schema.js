@@ -2,7 +2,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runMigrations } from './schema-runner.js';
 
-export const CURRENT_SCHEMA_VERSION = 1;
+export const CURRENT_SCHEMA_VERSION = 2;
 
 // MySQL 8 schema mirroring sqlite-schema.js. Key dialect choices:
 //   - VARCHAR(128) on PK string columns. The plan called for VARCHAR(128)
@@ -59,6 +59,14 @@ export async function initSchema(pool) {
                     await pool.query(stmt);
                 } catch (err) {
                     if (err && err.code === 'ER_DUP_KEYNAME') continue;
+                    // Both columns are added by one atomic MySQL DDL statement.
+                    // A restart can encounter them before the version was recorded.
+                    if (err?.code === 'ER_DUP_FIELDNAME' && /^ALTER TABLE chats\s+ADD COLUMN message_storage\b/.test(stmt)) {
+                        const [rows] = await pool.query(`SELECT COLUMN_NAME FROM information_schema.COLUMNS
+                            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'chats'
+                            AND COLUMN_NAME IN ('message_storage', 'message_bytes')`);
+                        if (rows.length === 2) continue;
+                    }
                     throw err;
                 }
             }

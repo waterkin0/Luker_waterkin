@@ -6,7 +6,7 @@ const columns = 'handle, char_dir, name, is_group, group_id';
 export function prepareChatMessages(db) {
     const latest = db.prepare(`SELECT position FROM chat_messages WHERE ${where} ORDER BY position DESC LIMIT 1`);
     const one = db.prepare(`SELECT doc FROM chat_messages WHERE ${where} AND position=?`);
-    const all = db.prepare(`SELECT doc FROM chat_messages WHERE ${where} ORDER BY position`);
+    const all = db.prepare(`SELECT position, doc FROM chat_messages WHERE ${where} ORDER BY position`);
     const hasGeneration = db.prepare(`SELECT 1 FROM chat_messages WHERE ${where} AND gen_id=? LIMIT 1`);
     const insert = db.prepare(`INSERT INTO chat_messages (${columns}, position, doc) VALUES (?, ?, ?, ?, ?, ?, ?)`);
     const update = db.prepare(`UPDATE chat_messages SET doc=? WHERE ${where} AND position=?`);
@@ -37,6 +37,18 @@ export function prepareChatMessages(db) {
 
     return {
         readBody,
+        rawMessages: params => all.iterate(...params),
+        async replaceAllRows(params, messages) {
+            deleteTail.run(...params, 0);
+            let position = 0;
+            let bytes = 0;
+            for await (const message of messages) {
+                const doc = JSON.stringify(message) ?? 'null';
+                insert.run(...params, position++, doc);
+                bytes += Buffer.byteLength(doc);
+            }
+            return bytes;
+        },
         read(params, key, row) {
             const { header } = parseChatDocument(row.doc, key);
             const messageCount = (latest.get(...params)?.position ?? -1) + 1;
