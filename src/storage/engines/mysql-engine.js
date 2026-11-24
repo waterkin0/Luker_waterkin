@@ -4,6 +4,7 @@ import { MysqlTransaction } from './mysql-engine-transaction.js';
 import { CURRENT_SCHEMA_VERSION, initSchema } from './mysql-schema.js';
 import { dumpSqlChatMessages } from './sql-chat-messages.js';
 import { USER_DELETE_TABLES, replayUserDump } from './sql-user-restore.js';
+import { createSqlStorageInspection } from './sql-storage-inspector.js';
 import { withRetry } from '../retry.js';
 import { logEngineError } from '../engine-logger.js';
 
@@ -89,6 +90,10 @@ function acquireWithTimeout(pool, timeoutMs) {
 
 export class MysqlEngine {
     getSchemaVersion() { return CURRENT_SCHEMA_VERSION; }
+
+    withStorageInspection(handle, inspect) {
+        return this.withTransaction(handle, tx => inspect(createSqlStorageInspection(async (sql, args) => (await tx._conn.execute(sql, args))[0], 'mysql')));
+    }
     /**
      * `acquireTimeoutMs` is currently THREADED INTO TWO semantically different
      * phases:

@@ -6,6 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import { SqliteTransaction } from './sqlite-engine-transaction.js';
+import { createSqlStorageInspection } from './sql-storage-inspector.js';
 import { CURRENT_SCHEMA_VERSION, initSchema } from './sqlite-schema.js';
 
 export class SqliteEngine {
@@ -52,6 +53,28 @@ export class SqliteEngine {
 
     getSchemaVersion() {
         return CURRENT_SCHEMA_VERSION;
+    }
+
+    withStorageInspection(handle, inspect) {
+        return this._enqueue(handle, async () => {
+            const existing = this._dbs.get(handle);
+            const dbPath = path.join(this._directoriesByHandle(handle).root, 'luker-storage.sqlite');
+            if (!existing) {
+                try { await fsPromises.stat(dbPath); } catch (error) {
+                    if (error.code === 'ENOENT') return null;
+                    throw error;
+                }
+            }
+            const db = existing ?? new Database(dbPath, { readonly: true, fileMustExist: true });
+            try {
+                const version = db.pragma('user_version', { simple: true });
+                if (version !== 1 && version !== CURRENT_SCHEMA_VERSION) throw new Error(`Unsupported SQLite schema version ${version}`);
+                const query = (sql, args) => db.prepare(sql).all(...args);
+                return await inspect(createSqlStorageInspection(query, 'sqlite', { legacySchema: version === 1 }));
+            } finally {
+                if (!existing) db.close();
+            }
+        });
     }
 
     countLegacyChats(handle) {

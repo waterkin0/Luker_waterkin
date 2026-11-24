@@ -4,7 +4,7 @@ import { t, translate } from './i18n.js';
 import { ic, esc } from './luker-window.js';
 import { POPUP_TYPE, callGenericPopup } from './popup.js';
 import { ensureImageFormatSupported, getBase64Async, humanFileSize } from './utils.js';
-import { mountStorageInspector } from './storage-inspector.js';
+import { formatStorageUsage, mountStorageInspector } from './storage-inspector.js';
 import { formatAnnouncementBody } from './announcements.js';
 import { buildStorageBackendCreds } from './admin-storage-backend.js';
 import { openDataWindow } from './data-window.js';
@@ -41,6 +41,15 @@ import {
 
 const MB = 1024 * 1024;
 const BACKEND_MODES = ['fs', 'sqlite', 'mysql', 'postgres'];
+
+function formatAdminStorage(user, showQuota = false) {
+    const used = formatStorageUsage(user.storageBytes, user.storagePartial, user.storageEstimated);
+    if (!showQuota) return used;
+    if (user.storageQuotaBytes < 0) return `${used} / ${t`Unlimited`}`;
+    const limit = humanFileSize(user.storageQuotaBytes);
+    if (user.localQuotaUsedBytes == null || (!user.storagePartial && user.localQuotaUsedBytes === user.storageBytes)) return `${used} / ${limit}`;
+    return `${used} · ${t`Local quota: ${humanFileSize(user.localQuotaUsedBytes)} / ${limit}`}`;
+}
 
 const adminTitles = () => ({
     users: t`User management`,
@@ -670,7 +679,7 @@ export class AdminPages {
         const used = (this.need('overview').data?.users || []).find(x => x.handle === tp.handle);
         const radio = (mode, label) => `<button class="dw-radio${tp.mode === mode ? ' on' : ''}" data-act="adm-quota-mode" data-mode="${mode}"><span class="dw-ring"></span><span>${label}</span></button>`;
         return `
-            ${used ? `<div class="dw-list"><div class="dw-setrow"><span>${t`Used`}</span><span class="dw-setrow-val">${esc(humanFileSize(used.storageBytes || 0))} / ${esc(used.storageQuotaBytes >= 0 ? humanFileSize(used.storageQuotaBytes) : t`Unlimited`)}</span></div></div>` : ''}
+            ${used ? `<div class="dw-list"><div class="dw-setrow"><span>${t`Used`}</span><span class="dw-setrow-val">${esc(formatAdminStorage(used, true))}</span></div></div>` : ''}
             <div class="dw-radios">${radio('default', t`Default`)}${radio('custom', t`Custom`)}</div>
             ${tp.mode === 'custom' ? `<div class="dw-list"><div class="dw-setrow"><span>${t`Quota`}</span>
                 <span class="dw-num"><input class="dw-inp num" type="number" min="0" step="1" data-model="top.mb" value="${esc(tp.mb)}"><span class="dw-unit">MB</span></span></div></div>` : ''}
@@ -803,7 +812,7 @@ export class AdminPages {
                 ${tile(t`Enabled`, tot.enabledUsers ?? 0)}
                 ${tile(t`Admins`, tot.adminUsers ?? 0)}
                 ${tile(t`Password protected`, tot.protectedUsers ?? 0)}
-                ${tile(t`Total storage`, humanFileSize(tot.storageBytes ?? 0))}
+                ${tile(t`Total storage`, formatAdminStorage(tot))}
                 ${tile(t`Over quota`, tot.overQuotaUsers ?? 0, tot.overQuotaUsers > 0)}
                 ${tile(t`Default quota`, Number.isFinite(quota) && quota >= 0 ? humanFileSize(quota) : t`Unlimited`)}
             </div>
@@ -826,7 +835,7 @@ export class AdminPages {
                     </div>
                     ${ratio !== null ? `<div class="dw-adm-meter${over ? ' bad' : ''}"><i style="width:${Math.min(100, ratio * 100).toFixed(1)}%"></i></div>` : ''}
                 </div>
-                <span class="dw-adm-size">${esc(humanFileSize(u.storageBytes || 0))} / ${esc(u.storageQuotaBytes >= 0 ? humanFileSize(u.storageQuotaBytes) : t`Unlimited`)}</span>
+                <span class="dw-adm-size">${esc(formatAdminStorage(u, true))}</span>
             </button>`;
     }
 
@@ -1378,15 +1387,15 @@ export class AdminPages {
     storagePicker() {
         const q = String(this.top.query || '').trim().toLowerCase();
         const users = (this.res.overview?.data?.users || []).filter(u => !q || u.handle.toLowerCase().includes(q));
-        const total = (this.res.overview?.data?.users || []).reduce((n, u) => n + (u.storageBytes || 0), 0);
+        const totals = this.res.overview?.data?.totals;
         const row = (target, icon, name, size, tags = '') => `
             <button class="dw-adm-row" data-act="adm-storage-open" data-target="${esc(target)}">
                 <span class="dw-card-icon">${ic(icon)}</span>
                 <div class="dw-adm-row-main"><div class="dw-card-title"><span class="dw-card-name">${esc(name)}</span>${tags}</div></div>
-                <span class="dw-adm-size">${esc(humanFileSize(size))}</span>${ic('chev', 'dw-adm-chev')}
+                <span class="dw-adm-size">${esc(size)}</span>${ic('chev', 'dw-adm-chev')}
             </button>`;
-        return row('__all__', 'users', t`All Users`, total)
-            + users.map(u => row(u.handle, 'user', u.handle, u.storageBytes ?? 0,
+        return row('__all__', 'users', t`All Users`, formatAdminStorage(totals ?? {}))
+            + users.map(u => row(u.handle, 'user', u.handle, formatAdminStorage(u),
                 `${u.admin ? `<span class="dw-pilltag is-ok">${t`Admin`}</span>` : ''}${u.enabled === false ? `<span class="dw-pilltag is-bad">${t`Disabled`}</span>` : ''}`)).join('');
     }
 

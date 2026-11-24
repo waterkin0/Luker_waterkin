@@ -4,6 +4,7 @@ import { PgTransaction } from './postgres-engine-transaction.js';
 import { CURRENT_SCHEMA_VERSION, initSchema } from './postgres-schema.js';
 import { dumpSqlChatMessages, postgresChatQuery } from './sql-chat-messages.js';
 import { USER_DELETE_TABLES, replayUserDump } from './sql-user-restore.js';
+import { createSqlStorageInspection } from './sql-storage-inspector.js';
 import { withRetry } from '../retry.js';
 import { logEngineError } from '../engine-logger.js';
 
@@ -60,6 +61,10 @@ pg.types.setTypeParser(20, (val) => (val === null ? null : Number(val)));
 
 export class PgEngine {
     getSchemaVersion() { return CURRENT_SCHEMA_VERSION; }
+
+    withStorageInspection(handle, inspect) {
+        return this.withTransaction(handle, tx => inspect(createSqlStorageInspection(postgresChatQuery(tx._client), 'postgres')));
+    }
     constructor({
         url,
         poolSize = 10,

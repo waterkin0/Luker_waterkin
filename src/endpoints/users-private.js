@@ -21,7 +21,7 @@ import { color, Cache, getConfigValue, ensureDirectory, isValidUrl, normalizeZip
 import { getIpAddress, retryAfter } from '../express-common.js';
 import { createLanMigrationOffer, LAN_MIGRATION_PATH_PREFIX } from '../lan-migration.js';
 import { listForUser, mergeReadIds } from '../announcements.js';
-import { getStorageEngine } from '../storage/index.js';
+import { getStorageEngine, isStorageInitialized } from '../storage/index.js';
 import { ENGINE_META_ENTRY, ENGINE_DUMP_ENTRY } from '../storage/engine-backup-entries.js';
 import { crossModeRestore } from '../storage/migration/cross-mode-restore.js';
 import {
@@ -1861,6 +1861,7 @@ router.post('/storage/inspect', async (request, response) => {
             target: { type: 'self', handle: user.handle },
             user,
             adminSettings,
+            engine: isStorageInitialized() ? getStorageEngine() : undefined,
         });
         // pure lib 默认 target.handle:null · 这里补齐当前用户 handle
         result.target = { type: 'self', handle: user.handle };

@@ -28,6 +28,12 @@ const CATEGORY_META = {
     quota: { icon: 'chart-pie',   colorVar: '--storage-cat-quota'          },
 };
 
+export function formatStorageUsage(bytes, partial = false, estimated = false) {
+    if (bytes == null || (partial && bytes === 0)) return '?';
+    const qualifier = partial ? '≥ ' : estimated && bytes > 0 ? '≈ ' : '';
+    return qualifier + humanFileSize(bytes);
+}
+
 /**
  * Fetch InspectorResponse for given dataSource + path.
  */
@@ -154,23 +160,35 @@ class StorageInspector {
 
     _renderResponse(resp) {
         this._hideLoading();
-        this._renderQuota(resp.quota);
+        this._renderQuota(resp.quota, resp.storageDetails);
         this._renderStackedBar(resp);
         this._renderLegend(resp);
         this._renderBreadcrumbs(resp);
         this._renderList(resp);
     }
 
-    _renderQuota(quota) {
+    _renderQuota(quota, storageDetails) {
         const used = this.container.querySelector('.storageInspectorQuotaUsed');
         const total = this.container.querySelector('.storageInspectorQuotaTotal');
-        used.textContent = humanFileSize(quota?.usedBytes ?? 0);
+        const note = this.container.querySelector('.storageInspectorUsageNote');
+        const useLocalQuota = quota?.localUsedBytes != null && (quota.partial || quota.localUsedBytes !== quota.usedBytes);
+        const accounted = formatStorageUsage(quota?.usedBytes ?? 0, quota?.partial, storageDetails?.estimated);
+        used.textContent = useLocalQuota ? humanFileSize(quota.localUsedBytes) : accounted;
         if (quota?.quotaBytes === null || quota?.quotaBytes === undefined) {
             total.textContent = t`Unlimited`;
         } else {
             total.textContent = humanFileSize(quota.quotaBytes);
         }
         used.classList.toggle('storageInspectorQuotaOver', !!quota?.over);
+        this.container.querySelector('.storageInspectorQuota').classList.toggle('displayNone', !quota && this.provider.id === 'rest');
+
+        const notes = [];
+        if (useLocalQuota) notes.push(t`Account data: ${accounted}. Quota uses local disk space.`);
+        if (storageDetails?.estimated) notes.push(t`Database sizes are estimates.`);
+        if (storageDetails?.sqliteDiskBytes > 0) notes.push(t`SQLite files on disk: ${humanFileSize(storageDetails.sqliteDiskBytes)} (shown separately).`);
+        if (quota?.partial) notes.push(t`Some usage could not be measured. Refresh to retry.`);
+        note.textContent = notes.join(' ');
+        note.classList.toggle('displayNone', !notes.length);
     }
 
     _renderStackedBar(resp) {
@@ -183,7 +201,7 @@ class StorageInspector {
             seg.className = 'storageInspectorBarSegment';
             seg.style.width = `${(e.sizeBytes / total * 100).toFixed(2)}%`;
             seg.style.background = this._colorFor(e);
-            seg.title = `${translate(e.label)}: ${humanFileSize(e.sizeBytes)}`;
+            seg.title = `${translate(e.label)}: ${formatStorageUsage(e.sizeBytes, e.partial)}`;
             seg.addEventListener('click', () => {
                 if (e.canDrill) this.navigateTo([...this.pathStack, e.key]);
             });
@@ -202,7 +220,7 @@ class StorageInspector {
             swatch.className = 'storageInspectorLegendSwatch';
             swatch.style.background = this._colorFor(e);
             const label = document.createElement('span');
-            label.textContent = `${translate(e.label)} · ${humanFileSize(e.sizeBytes)}`;
+            label.textContent = `${translate(e.label)} · ${formatStorageUsage(e.sizeBytes, e.partial)}`;
             item.append(swatch, label);
             legend.appendChild(item);
         }
@@ -287,7 +305,7 @@ class StorageInspector {
 
         const size = document.createElement('span');
         size.className = 'storageInspectorEntrySize';
-        size.textContent = entry.sizeBytes == null ? '?' : humanFileSize(entry.sizeBytes);
+        size.textContent = formatStorageUsage(entry.sizeBytes, entry.partial);
 
         row.append(icon, label, dots, size);
 

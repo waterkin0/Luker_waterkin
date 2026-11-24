@@ -148,6 +148,40 @@ export const CATEGORY_MAP = Object.freeze(
     Object.fromEntries(CATEGORIES.map(c => [c.key, c])),
 );
 
+const activeSqliteFiles = new Set(['luker-storage.sqlite', 'luker-storage.sqlite-wal', 'luker-storage.sqlite-shm', 'luker-storage.sqlite-journal']);
+const sqlModes = new Set(['sqlite', 'mysql', 'postgres']);
+const sqlUnavailableNote = 'Database usage is unavailable. Refresh to retry.';
+
+function storageContext(engine, handle) {
+    if (!sqlModes.has(engine?.kind)) return null;
+    const context = { engine, handle };
+    let totals;
+    context.totals = () => totals ??= readSqlInspection(context, sql => sql.totals(handle));
+    return context;
+}
+
+function categoryIncludes(category, context) {
+    if (context && category.key === 'chats') return [];
+    if (context && category.key === 'other') {
+        return [...category.includes, ...CATEGORY_MAP.chats.includes.map(include => ({ ...include, historical: true }))];
+    }
+    return category.includes;
+}
+
+async function categoryGlob(userRoot, include, context) {
+    const abs = path.join(userRoot, include.rel);
+    const { matched } = await walkGlob(path.dirname(abs), path.basename(abs));
+    return context?.engine.kind === 'sqlite' && include.rel === 'luker-storage.sqlite*'
+        ? matched.filter(file => !activeSqliteFiles.has(file.name))
+        : matched;
+}
+
+async function sqliteDiskBytes(userRoot, context) {
+    if (context?.engine.kind !== 'sqlite') return undefined;
+    const sizes = await Promise.all([...activeSqliteFiles].map(file => statFileSize(path.join(userRoot, file))));
+    return sizes.reduce((total, entry) => total + entry.sizeBytes, 0);
+}
+
 /**
  * 判断相对 `data/<handle>/` 的路径是否命中敏感文件（secrets.json 家族）。
  * 深入敏感文件的子路径仍算敏感（用于拒绝 drill-down）。
@@ -301,10 +335,10 @@ async function walkGlob(parentAbs, pattern) {
 /**
  * 计算 category 顶层总量 (遍历所有 includes 求和)。
  */
-async function computeCategorySize(userRoot, category) {
+async function computeCategorySize(userRoot, category, context) {
     let sizeBytes = 0;
     let childCount = 0;
-    for (const inc of category.includes) {
+    for (const inc of categoryIncludes(category, context)) {
         const abs = path.join(userRoot, inc.rel);
         if (inc.kind === 'dir') {
             const r = await walkDirSize(abs);
@@ -315,12 +349,17 @@ async function computeCategorySize(userRoot, category) {
             sizeBytes += r.sizeBytes;
             if (r.sizeBytes > 0) childCount += 1;
         } else if (inc.kind === 'glob') {
-            const parent = path.dirname(abs);
-            const pat = path.basename(abs);
-            const r = await walkGlob(parent, pat);
-            sizeBytes += r.sizeBytes;
-            childCount += r.matched.length;
+            const matches = await categoryGlob(userRoot, inc, context);
+            sizeBytes += matches.reduce((sum, file) => sum + file.size, 0);
+            childCount += matches.length;
         }
+    }
+    if (context && (category.key === 'chats' || category.key === 'other')) {
+        const { data, error } = await context.totals();
+        if (error) return { sizeBytes: sizeBytes || null, childCount, error, partial: true };
+        if (category.key === 'chats') return { sizeBytes: data?.chatBytes ?? 0, childCount: data?.chatCount ?? 0 };
+        sizeBytes += data?.otherBytes ?? 0;
+        if (data?.otherCount) childCount++;
     }
     return { sizeBytes, childCount };
 }
@@ -350,62 +389,88 @@ export function __setCategoryWalkSoftTimeoutForTest(ms) {
  * 超时时返回 { sizeBytes: null, childCount: 0, error: 'timeout' } ·
  * walker 本身 (computeCategorySize) 继续在后台跑,不 hard-abort。
  */
-export async function computeCategorySizeWithTimeout(userRoot, category) {
-    const walkP = computeCategorySize(userRoot, category);
+async function withInspectionTimeout(task, fallback) {
     let timer;
-    const timerP = new Promise((resolve) => {
-        timer = setTimeout(
-            () => resolve({ __timeout: true }),
-            CATEGORY_WALK_SOFT_TIMEOUT_MS,
-        );
-    });
-    const winner = await Promise.race([walkP, timerP]);
-    if (winner && winner.__timeout) {
-        // walker 未完成 · 让它继续跑到底 (不 detach warning)
-        walkP.catch(() => { /* swallow · walker 结果被丢弃 */ });
+    try {
+        return await Promise.race([task, new Promise(resolve => {
+            timer = setTimeout(() => resolve(fallback()), CATEGORY_WALK_SOFT_TIMEOUT_MS);
+        })]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function readSqlInspection(context, read) {
+    const { engine, handle } = context;
+    const unavailable = () => ({ data: null, error: 'database' });
+    try {
+        return await withInspectionTimeout(Promise.resolve(engine.withStorageInspection(handle, read)).then(data => ({ data })), unavailable);
+    } catch (error) {
+        console.warn('storage-inspector: database usage query failed', error?.code ?? error?.name);
+        return unavailable();
+    }
+}
+
+export function computeCategorySizeWithTimeout(userRoot, category, context) {
+    return withInspectionTimeout(computeCategorySize(userRoot, category, context), () => {
         console.warn(
             `storage-inspector: category ${category.key} walk exceeded ${CATEGORY_WALK_SOFT_TIMEOUT_MS}ms, returning null size`,
         );
         return { sizeBytes: null, childCount: 0, error: 'timeout' };
-    }
-    clearTimeout(timer);
-    return winner;
+    });
+}
+
+function categoryEntry(category, { sizeBytes, childCount, error, partial }) {
+    return {
+        key: category.key,
+        label: category.label,
+        icon: category.icon,
+        kind: 'category',
+        sizeBytes,
+        mtimeMs: null,
+        childCount,
+        canDrill: sizeBytes !== null || (error === 'database' && category.key === 'other'),
+        note: error === 'timeout' ? 'Walk exceeded time limit; refresh to retry.' : error === 'database' ? sqlUnavailableNote : null,
+        ...(partial ? { partial } : {}),
+    };
 }
 
 /**
  * L0 (打开 Inspector 时的第一层) · 返回全 10 类 total + quota。
  * 并行 walk 每类 · 各类间独立超时不影响其它类。
  */
-export async function enumerateRoot(userRoot, user, adminSettings) {
-    const catResults = await Promise.all(CATEGORIES.map(async (cat) => {
-        const { sizeBytes, childCount, error } = await computeCategorySizeWithTimeout(userRoot, cat);
-        return {
-            key: cat.key,
-            label: cat.label,
-            icon: cat.icon,
-            kind: 'category',
-            sizeBytes,
-            mtimeMs: null,
-            childCount,
-            // timeout 时不让钻 (size 未知 · 也可能 sub walk 同样爆);正常情况允许
-            canDrill: sizeBytes !== null,
-            note: error === 'timeout' ? 'Walk exceeded time limit; refresh to retry.' : null,
-        };
-    }));
-
-    // usedBytes 汇总:null size 视为 0 (否则汇总里含 null)
-    const usedBytes = catResults.reduce((s, e) => s + (e.sizeBytes ?? 0), 0);
+async function summarizeUser(userRoot, user, adminSettings, context) {
+    const entries = await Promise.all(CATEGORIES.map(async category =>
+        categoryEntry(category, await computeCategorySizeWithTimeout(userRoot, category, context))));
     const quotaRaw = getEffectiveUserQuotaBytes(user, adminSettings);
     const quotaBytes = quotaRaw >= 0 ? quotaRaw : null;
-    const over = quotaBytes !== null && usedBytes > quotaBytes;
+    const usedBytes = entries.reduce((sum, entry) => sum + (entry.sizeBytes ?? 0), 0);
+    const partial = entries.some(entry => entry.sizeBytes === null || entry.partial);
+    // Write quota enforcement uses the account's local data directory.
+    const localUsedBytes = quotaBytes === null ? null : await getDirectorySizeBytes(userRoot);
+    const over = quotaBytes !== null && localUsedBytes > quotaBytes;
+    return { entries, quota: { usedBytes, quotaBytes, over, partial, localUsedBytes } };
+}
+
+export function enumerateStorageAccounts(users, adminSettings, engine) {
+    return runWithConcurrency(users.map(({ user, root }) => async () => {
+        const { quota } = await summarizeUser(root, user, adminSettings, storageContext(engine, user.handle));
+        return quota;
+    }), 8);
+}
+
+export async function enumerateRoot(userRoot, user, adminSettings, engine) {
+    const context = storageContext(engine, user?.handle);
+    const { entries, quota } = await summarizeUser(userRoot, user, adminSettings, context);
 
     return {
         target: { type: 'self', handle: user?.handle ?? null },
-        quota: { usedBytes, quotaBytes, over },
+        quota,
         path: [],
         breadcrumbs: [{ label: 'Storage', path: [] }],
         isLeaf: false,
-        entries: catResults,
+        entries,
+        ...(context ? { storageDetails: { estimated: true, sqliteDiskBytes: await sqliteDiskBytes(userRoot, context) } } : {}),
     };
 }
 
@@ -417,7 +482,7 @@ export async function enumerateRoot(userRoot, user, adminSettings) {
  * - worlds / extensions / vectors (simple) → 直接展开该 category 唯一目录
  * - images / attachments / presets / backups (grouped) → 预定义 sub-categories 列表
  */
-export async function enumerateCategory(userRoot, categoryKey) {
+export async function enumerateCategory(userRoot, categoryKey, context) {
     const cat = CATEGORY_MAP[categoryKey];
     if (!cat) {
         throw new StorageInspectorError('E_INVALID_PATH', `unknown category: ${categoryKey}`);
@@ -425,7 +490,7 @@ export async function enumerateCategory(userRoot, categoryKey) {
 
     // chats 分派 · L2 = 每 character 一行 + 群组聊天虚拟条目
     if (categoryKey === 'chats') {
-        return enumerateChatsCategory(userRoot);
+        return context ? enumerateSqlChats(context, []) : enumerateChatsCategory(userRoot);
     }
 
     // characters 分派 · L2 = 每 character 一行(卡 + sprites + sidecar 合计)
@@ -435,7 +500,7 @@ export async function enumerateCategory(userRoot, categoryKey) {
 
     // other 分派 · L2 直接是叶子 · 显式条目 + secrets.json 标 sensitive
     if (categoryKey === 'other') {
-        return enumerateOtherCategory(userRoot);
+        return enumerateOtherCategory(userRoot, context);
     }
 
     // grouped → sub-categories
@@ -721,6 +786,77 @@ const CHAT_SIDECAR_INFIX = '.luker-state.';
  */
 const GROUP_CHATS_VIRTUAL_KEY = '__group_chats__';
 
+function sqlPathKey(parts) {
+    return 'db-' + Buffer.from(JSON.stringify(parts)).toString('base64url');
+}
+
+function decodeSqlPathKey(segment, length) {
+    if (segment.length <= 8192 && /^db-[A-Za-z0-9_-]+$/.test(segment)) {
+        try {
+            const parts = JSON.parse(Buffer.from(segment.slice(3), 'base64url').toString('utf8'));
+            if (Array.isArray(parts) && parts.length === length && parts.every(part => typeof part === 'string') && sqlPathKey(parts) === segment) return parts;
+        } catch { /* invalid key */ }
+    }
+    throw new StorageInspectorError('E_INVALID_PATH', 'invalid database chat key');
+}
+
+function sqlChatEntry(key, label, icon, kind, sizeBytes, childCount = 0, mtimeMs = null) {
+    return { key, label, icon, kind, sizeBytes, childCount, mtimeMs, canDrill: childCount > 0, note: null };
+}
+
+async function enumerateSqlChats(context, deeper) {
+    const [groupKey, chatKey] = deeper;
+    const { handle } = context;
+    const isGroup = groupKey === GROUP_CHATS_VIRTUAL_KEY;
+    const [character] = groupKey && !isGroup ? decodeSqlPathKey(groupKey, 1) : [];
+    const breadcrumbs = [{ label: 'Storage', path: [] }, { label: 'Chats', path: ['chats'] }];
+    if (groupKey) breadcrumbs.push({ label: isGroup ? 'Group Chats' : character, path: ['chats', groupKey] });
+    const result = {
+        target: { type: 'self', handle: null },
+        quota: null,
+        path: ['chats', ...deeper],
+        breadcrumbs,
+        isLeaf: Boolean(chatKey),
+        storageDetails: { estimated: true },
+        entries: [],
+    };
+    let measured;
+    if (chatKey) {
+        const [charDir, name, groupId] = decodeSqlPathKey(chatKey, 3);
+        if (!isGroup && charDir !== character) throw new StorageInspectorError('E_INVALID_PATH', 'chat does not belong to the character');
+        breadcrumbs.push({ label: name, path: result.path });
+        measured = await readSqlInspection(context, sql => sql.chat(handle, { isGroup: Number(isGroup), charDir, name, groupId }));
+        if (measured.data) {
+            const { metadataBytes, messageBytes, states, updatedAt } = measured.data;
+            result.entries = [
+                sqlChatEntry('__metadata__', 'Chat Metadata', 'gear', 'chat-metadata', metadataBytes, 0, updatedAt),
+                sqlChatEntry('__messages__', 'Messages', 'comment-dots', 'chat-messages', messageBytes, 0, updatedAt),
+                ...states.map(({ namespace, sizeBytes }) => sqlChatEntry(sqlPathKey([namespace]), namespace, 'database', 'chat-sidecar', sizeBytes)),
+            ];
+        } else if (!measured.error) throw new StorageInspectorError('E_INVALID_PATH', 'chat not found');
+    } else if (groupKey) {
+        measured = await readSqlInspection(context, sql => sql.chats(handle, { isGroup: Number(isGroup), charDir: character }));
+        const rows = measured.data ?? [];
+        if (!isGroup && !rows.length && !measured.error) throw new StorageInspectorError('E_INVALID_PATH', 'character has no chats');
+        result.entries = rows.map(row => sqlChatEntry(sqlPathKey([row.charDir, row.name, row.groupId]), row.name,
+            isGroup ? 'comments' : 'comment', 'chat-file', row.sizeBytes, 1 + row.stateCount, row.updatedAt));
+    } else {
+        measured = await readSqlInspection(context, sql => sql.groups(handle));
+        const rows = measured.data ?? [];
+        result.entries = rows.map(row => row.isGroup
+            ? sqlChatEntry(GROUP_CHATS_VIRTUAL_KEY, 'Group Chats', 'users', 'group-chats-virtual', row.sizeBytes, row.chatCount)
+            : sqlChatEntry(sqlPathKey([row.charDir]), row.charDir, 'user', 'character-chat-group', row.sizeBytes, row.chatCount));
+        if (!measured.error && !rows.some(row => row.isGroup)) {
+            result.entries.push(sqlChatEntry(GROUP_CHATS_VIRTUAL_KEY, 'Group Chats', 'users', 'group-chats-virtual', 0));
+        }
+    }
+    if (measured.error) {
+        result.entries = [{ ...sqlChatEntry('__unavailable__', 'Chats', 'comment', 'storage-unavailable', null), note: sqlUnavailableNote }];
+    }
+    result.entries.sort((a, b) => (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0));
+    return result;
+}
+
 /**
  * L2 · chats 类顶层:每 character 一行 + 群组聊天虚拟条目.
  * 按 sizeBytes 降序排.
@@ -802,7 +938,22 @@ export async function enumerateChatsCharacter(userRoot, charKey) {
         throw new StorageInspectorError('E_INVALID_PATH', `character not found: ${charKey}`);
     }
 
-    // chat 主体 = *.jsonl(排除 sidecar;sidecar 是 *.luker-state.<ns>.json)
+    const entries = await enumerateChatEntries(dirAbs, raw, 'comment');
+    return {
+        target: { type: 'self', handle: null },
+        quota: null,
+        path: ['chats', charKey],
+        breadcrumbs: [
+            { label: 'Storage', path: [] },
+            { label: 'Chats', path: ['chats'] },
+            { label: charKey, path: ['chats', charKey] },
+        ],
+        isLeaf: false,
+        entries,
+    };
+}
+
+async function enumerateChatEntries(dirAbs, raw, icon) {
     const chatFiles = raw.filter(e => e.isFile() && e.name.endsWith('.jsonl'));
     const entries = await Promise.all(chatFiles.map(async (e) => {
         const abs = path.join(dirAbs, e.name);
@@ -819,7 +970,7 @@ export async function enumerateChatsCharacter(userRoot, charKey) {
         return {
             key: e.name,
             label: e.name,
-            icon: 'comment',
+            icon,
             kind: 'chat-file',
             sizeBytes: st.size + sidecarTotal,
             mtimeMs: st.mtimeMs,
@@ -830,18 +981,7 @@ export async function enumerateChatsCharacter(userRoot, charKey) {
     }));
     entries.sort((a, b) => b.sizeBytes - a.sizeBytes);
 
-    return {
-        target: { type: 'self', handle: null },
-        quota: null,
-        path: ['chats', charKey],
-        breadcrumbs: [
-            { label: 'Storage', path: [] },
-            { label: 'Chats', path: ['chats'] },
-            { label: charKey, path: ['chats', charKey] },
-        ],
-        isLeaf: false,
-        entries,
-    };
+    return entries;
 }
 
 /**
@@ -849,10 +989,8 @@ export async function enumerateChatsCharacter(userRoot, charKey) {
  */
 export async function enumerateGroupChats(userRoot) {
     const dirAbs = path.join(userRoot, 'group chats');
-    const rows = await enumerateDirEntries(dirAbs);
-    // 只保留 .jsonl(group chats 无 sidecar,但可能有别的杂文件)
-    const entries = rows.filter(r => r.label.endsWith('.jsonl'))
-        .map(r => ({ ...r, icon: 'comments', kind: 'chat-file', canDrill: true, childCount: 1 }));
+    const raw = await fsPromises.readdir(dirAbs, { withFileTypes: true }).catch(() => []);
+    const entries = await enumerateChatEntries(dirAbs, raw, 'comments');
 
     return {
         target: { type: 'self', handle: null },
@@ -918,9 +1056,8 @@ export async function enumerateChatFile(chatAbsPath, chatFileName, categoryPath)
     const totalBytes = st.size;
     const firstLineLen = await readFirstLineByteLen(chatAbsPath);
     const metaSize = firstLineLen >= 0 ? firstLineLen : totalBytes;
-    // messagesBytes = totalBytes - metaSize - 1(减去 metadata 行末尾那个 \n);
-    // 首行读失败则 messages 视 0(整文件已进 metaSize).
-    const messagesSize = firstLineLen >= 0 ? Math.max(0, totalBytes - firstLineLen - 1) : 0;
+    // Count the line separator so the detail adds up to the file size.
+    const messagesSize = Math.max(0, totalBytes - metaSize);
 
     const entries = [
         {
@@ -947,7 +1084,7 @@ export async function enumerateChatFile(chatAbsPath, chatFileName, categoryPath)
         },
     ];
 
-    // sidecar 检测 · 只对 chats/<char>/*.jsonl 有效;group chats 无 sidecar
+    // Character and group chats share the same state sidecar naming.
     const parentDir = path.dirname(chatAbsPath);
     const baseName = chatFileName.endsWith('.jsonl')
         ? chatFileName.slice(0, -'.jsonl'.length) : chatFileName;
@@ -1156,10 +1293,10 @@ export async function enumerateCharacterDetail(userRoot, charKey) {
  * - file(sensitive):  即使 size=0 也显示 · kind='sensitive-blob' + icon='lock' + canDrill:false
  * - glob: 用 walkGlob · 每个匹配一行
  */
-async function enumerateOtherCategory(userRoot) {
+async function enumerateOtherCategory(userRoot, context) {
     const cat = CATEGORY_MAP.other;
     const entries = [];
-    for (const inc of cat.includes) {
+    for (const inc of categoryIncludes(cat, context)) {
         if (inc.kind === 'dir') {
             const abs = path.join(userRoot, inc.rel);
             const { sizeBytes, childCount } = await walkDirSize(abs);
@@ -1167,7 +1304,8 @@ async function enumerateOtherCategory(userRoot) {
             const st = await fsPromises.stat(abs).catch(() => null);
             entries.push({
                 key: inc.rel,
-                label: inc.rel,
+                label: inc.historical ? 'Historical chat files' : inc.rel,
+                ...(inc.historical ? { labelSuffix: ` (${inc.rel})` } : {}),
                 icon: 'folder',
                 kind: 'directory',
                 sizeBytes,
@@ -1206,10 +1344,8 @@ async function enumerateOtherCategory(userRoot) {
                 });
             }
         } else if (inc.kind === 'glob') {
-            const parent = path.dirname(path.join(userRoot, inc.rel));
-            const pat = path.basename(inc.rel);
-            const r = await walkGlob(parent, pat);
-            for (const m of r.matched) {
+            const matches = await categoryGlob(userRoot, inc, context);
+            for (const m of matches) {
                 entries.push({
                     key: m.name,
                     label: m.name,
@@ -1219,10 +1355,17 @@ async function enumerateOtherCategory(userRoot) {
                     mtimeMs: m.mtimeMs,
                     childCount: 0,
                     canDrill: false,
-                    note: null,
+                    note: inc.rel === 'luker-storage.sqlite*' ? 'Historical database file' : null,
                 });
             }
         }
+    }
+    if (context) {
+        const { data, error } = await context.totals();
+        if (data?.otherCount || error) entries.push({
+            ...sqlChatEntry('__database_other__', 'Other database data', 'database', 'database-data', error ? null : data.otherBytes),
+            note: error ? sqlUnavailableNote : null,
+        });
     }
     entries.sort((a, b) => (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0));
 
@@ -1236,6 +1379,7 @@ async function enumerateOtherCategory(userRoot) {
         ],
         isLeaf: true,
         entries,
+        ...(context ? { storageDetails: { estimated: true, sqliteDiskBytes: await sqliteDiskBytes(userRoot, context) } } : {}),
     };
 }
 
@@ -1267,14 +1411,15 @@ export async function resolvePath(userRoot, pathArr, opts) {
         }
     }
 
+    const context = storageContext(opts.engine, opts.target?.handle ?? opts.user?.handle);
     // Dispatch
     if (pathArr.length === 0) {
-        return enumerateRoot(userRoot, opts.user, opts.adminSettings);
+        return enumerateRoot(userRoot, opts.user, opts.adminSettings, opts.engine);
     }
     const [categoryKey, ...deeper] = pathArr;
 
     if (deeper.length === 0) {
-        return enumerateCategory(userRoot, categoryKey);
+        return enumerateCategory(userRoot, categoryKey, context);
     }
 
     // chats:['chats', charKey, chatFileName?] 最大深度 3
@@ -1283,6 +1428,7 @@ export async function resolvePath(userRoot, pathArr, opts) {
         if (rest.length > 0) {
             throw new StorageInspectorError('E_INVALID_PATH', 'chats path max depth = 3');
         }
+        if (context) return enumerateSqlChats(context, deeper);
         if (charKey === GROUP_CHATS_VIRTUAL_KEY) {
             if (!chatFileName) return enumerateGroupChats(userRoot);
             const abs = path.join(userRoot, 'group chats', chatFileName);
@@ -1351,45 +1497,46 @@ export async function resolvePath(userRoot, pathArr, opts) {
  * @param {object} adminSettings — 保留形参供未来扩展(如按 admin 阈值过滤);当前实现不消费
  * @returns {Promise<object>} InspectorResponse
  */
-export async function enumerateAggregateRoot(users, adminSettings) {
+export async function enumerateAggregateRoot(users, adminSettings, engine) {
     // CONCURRENCY 上限 20 · 是 fd/内存开销与并行收益的折中;
     // 典型多用户 server(10-100 用户)满并行会撞 ENFILE(默认 fd 上限 1024),
     // 20 * 10 类 = 200 并发 walk 是安全的(留足给其它 fs / db 使用者)。
     const CONCURRENCY = 20;
     const tasks = [];
     for (const u of users) {
+        const context = storageContext(engine, u.handle);
         for (const cat of CATEGORIES) {
             tasks.push(async () => {
-                const { sizeBytes } = await computeCategorySizeWithTimeout(u.root, cat);
-                return { handle: u.handle, catKey: cat.key, sizeBytes: sizeBytes ?? 0 };
+                const usage = await computeCategorySizeWithTimeout(u.root, cat, context);
+                return { catKey: cat.key, ...usage };
             });
         }
     }
     const results = await runWithConcurrency(tasks, CONCURRENCY);
 
     const catTotals = Object.fromEntries(CATEGORIES.map(c => [c.key, 0]));
-    for (const r of results) catTotals[r.catKey] += r.sizeBytes;
+    const incomplete = new Map();
+    for (const r of results) {
+        catTotals[r.catKey] += r.sizeBytes ?? 0;
+        if (r.error) incomplete.set(r.catKey, r.error);
+    }
     const usedBytes = Object.values(catTotals).reduce((s, v) => s + v, 0);
 
-    const entries = CATEGORIES.map(cat => ({
-        key: cat.key,
-        label: cat.label,
-        icon: cat.icon,
-        kind: 'category',
-        sizeBytes: catTotals[cat.key],
-        mtimeMs: null,
-        childCount: users.length,
-        canDrill: catTotals[cat.key] > 0,
-        note: null,
-    }));
+    const entries = CATEGORIES.map(cat => {
+        const bytes = catTotals[cat.key];
+        const error = incomplete.get(cat.key);
+        const entry = categoryEntry(cat, { sizeBytes: error && bytes === 0 ? null : bytes, childCount: users.length, error, partial: Boolean(error) });
+        return { ...entry, canDrill: Boolean(error) || bytes > 0 };
+    });
 
     return {
         target: { type: 'aggregate', handle: null },
-        quota: { usedBytes, quotaBytes: null, over: false },
+        quota: { usedBytes, quotaBytes: null, over: false, partial: incomplete.size > 0 },
         path: [],
         breadcrumbs: [{ label: 'Storage · All Users', path: [] }],
         isLeaf: false,
         entries,
+        ...(sqlModes.has(engine?.kind) ? { storageDetails: { estimated: true } } : {}),
     };
 }
 
@@ -1404,18 +1551,18 @@ export async function enumerateAggregateRoot(users, adminSettings) {
  * @param {string} categoryKey
  * @returns {Promise<object>} InspectorResponse
  */
-export async function enumerateAggregateCategory(users, categoryKey) {
+export async function enumerateAggregateCategory(users, categoryKey, engine) {
     const cat = CATEGORY_MAP[categoryKey];
     if (!cat) {
         throw new StorageInspectorError('E_INVALID_PATH', `unknown category: ${categoryKey}`);
     }
-    const userSizes = await Promise.all(users.map(async (u) => {
-        const { sizeBytes } = await computeCategorySizeWithTimeout(u.root, cat);
-        return { handle: u.handle, sizeBytes: sizeBytes ?? 0 };
-    }));
+    const userSizes = await runWithConcurrency(users.map(u => async () => {
+        const usage = await computeCategorySizeWithTimeout(u.root, cat, storageContext(engine, u.handle));
+        return { handle: u.handle, ...usage };
+    }), 20);
     const entries = userSizes
-        .filter(x => x.sizeBytes > 0)
-        .sort((a, b) => b.sizeBytes - a.sizeBytes)
+        .filter(x => x.error || x.sizeBytes > 0)
+        .sort((a, b) => (b.sizeBytes ?? -1) - (a.sizeBytes ?? -1))
         .map(x => ({
             key: x.handle,
             label: x.handle,
@@ -1425,7 +1572,8 @@ export async function enumerateAggregateCategory(users, categoryKey) {
             mtimeMs: null,
             childCount: 1,
             canDrill: true,   // 点击 = 跳转到该 user 的 Inspector 定位到该类别
-            note: null,
+            note: x.error ? categoryEntry(cat, x).note : null,
+            ...(x.partial ? { partial: true } : {}),
         }));
     return {
         target: { type: 'aggregate', handle: null },
@@ -1437,6 +1585,7 @@ export async function enumerateAggregateCategory(users, categoryKey) {
         ],
         isLeaf: false,
         entries,
+        ...(sqlModes.has(engine?.kind) && (categoryKey === 'chats' || categoryKey === 'other') ? { storageDetails: { estimated: true } } : {}),
     };
 }
 

@@ -122,9 +122,9 @@ describe('enumerateChatFile · L4 leaf', () => {
             expect(meta.sizeBytes).toBeGreaterThan(0);
             expect(msgs.sizeBytes).toBeGreaterThan(0);
 
-            // math relation · metadataBytes + messagesBytes = totalBytes - 1(减去 metadata 行后那个 \n)
+            // Metadata and messages, including the line separator, cover the file.
             const totalBytes = (await fsPromises.stat(chatPath)).size;
-            expect(meta.sizeBytes + msgs.sizeBytes).toBe(totalBytes - 1);
+            expect(meta.sizeBytes + msgs.sizeBytes).toBe(totalBytes);
         } finally {
             await cleanup();
         }

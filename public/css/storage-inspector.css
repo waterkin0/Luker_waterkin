@@ -46,6 +46,7 @@
 }
 .storageInspectorQuotaUsed { font-weight: 600; }
 .storageInspectorQuotaOver { color: var(--warning, #d43); }
+.storageInspectorUsageNote { font-size: 0.85em; opacity: 0.75; }
 
 .storageInspectorStackedBar {
     display: flex;

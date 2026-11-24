@@ -10,8 +10,6 @@ import yauzl from 'yauzl';
 import {
     getAdminSettings,
     saveAdminSettings,
-    getEffectiveUserQuotaBytes,
-    getDirectorySizeBytes,
 } from '../admin-settings.js';
 import { checkForNewContent, CONTENT_TYPES } from './content-manager.js';
 import {
@@ -29,6 +27,7 @@ import {
     resolvePath,
     enumerateAggregateRoot,
     enumerateAggregateCategory,
+    enumerateStorageAccounts,
     StorageInspectorError,
 } from '../storage/inspector.js';
 import { DEFAULT_USER, PUBLIC_DIRECTORIES } from '../constants.js';
@@ -60,6 +59,7 @@ import {
     getStorageEngine,
     initStorage,
     isReadOnly,
+    isStorageInitialized,
     setReadOnly,
 } from '../storage/index.js';
 import { FsEngine } from '../storage/engines/fs-engine.js';
@@ -332,10 +332,11 @@ router.post('/overview', requireAdminMiddleware, async (_request, response) => {
         /** @type {import('../users.js').User[]} */
         const users = await storage.values(x => x.key.startsWith(KEY_PREFIX));
 
-        const usersWithStats = await Promise.all(users.map(async user => {
-            const directories = getUserDirectories(user.handle);
-            const storageBytes = await getDirectorySizeBytes(directories.root);
-            const effectiveQuotaBytes = getEffectiveUserQuotaBytes(user, adminSettings);
+        const engine = isStorageInitialized() ? getStorageEngine() : undefined;
+        const usage = await enumerateStorageAccounts(users.map(user => ({ user, root: getUserDirectories(user.handle).root })), adminSettings, engine);
+        const storageEstimated = Boolean(engine && engine.kind !== 'fs');
+        const usersWithStats = users.map((user, index) => {
+            const quota = usage[index];
 
             return {
                 handle: user.handle,
@@ -344,11 +345,14 @@ router.post('/overview', requireAdminMiddleware, async (_request, response) => {
                 enabled: user.enabled,
                 password: Boolean(user.password),
                 created: user.created,
-                storageBytes: storageBytes,
-                storageQuotaBytes: effectiveQuotaBytes,
-                storageUsageRatio: effectiveQuotaBytes >= 0 ? storageBytes / Math.max(effectiveQuotaBytes, 1) : null,
+                storageBytes: quota.usedBytes,
+                storagePartial: quota.partial,
+                storageEstimated,
+                localQuotaUsedBytes: quota.localUsedBytes,
+                storageQuotaBytes: quota.quotaBytes ?? -1,
+                storageUsageRatio: quota.quotaBytes === null ? null : quota.localUsedBytes / Math.max(quota.quotaBytes, 1),
             };
-        }));
+        });
 
         usersWithStats.sort((x, y) => (x.created ?? 0) - (y.created ?? 0));
 
@@ -358,7 +362,9 @@ router.post('/overview', requireAdminMiddleware, async (_request, response) => {
             adminUsers: usersWithStats.filter(x => x.admin).length,
             protectedUsers: usersWithStats.filter(x => x.password).length,
             storageBytes: usersWithStats.reduce((acc, user) => acc + user.storageBytes, 0),
-            overQuotaUsers: usersWithStats.filter(x => x.storageQuotaBytes >= 0 && x.storageBytes > x.storageQuotaBytes).length,
+            storagePartial: usersWithStats.some(user => user.storagePartial),
+            storageEstimated,
+            overQuotaUsers: usersWithStats.filter(x => x.storageQuotaBytes >= 0 && x.localQuotaUsedBytes > x.storageQuotaBytes).length,
         };
 
         const security = {
@@ -1533,6 +1539,7 @@ router.post('/storage/inspect-any', requireAdminMiddleware, async (request, resp
         }
         const pathArr = Array.isArray(rawPath) ? rawPath : [];
         const adminSettings = await getAdminSettings();
+        const engine = isStorageInitialized() ? getStorageEngine() : undefined;
 
         if (target === '__all__') {
             // Aggregate 模式
@@ -1549,10 +1556,10 @@ router.post('/storage/inspect-any', requireAdminMiddleware, async (request, resp
                 return { handle: h, root: dirs.root };
             });
             if (pathArr.length === 0) {
-                return response.json(await enumerateAggregateRoot(users, adminSettings));
+                return response.json(await enumerateAggregateRoot(users, adminSettings, engine));
             }
             // L1 aggregate(单类别下的用户 top 排列)
-            return response.json(await enumerateAggregateCategory(users, pathArr[0]));
+            return response.json(await enumerateAggregateCategory(users, pathArr[0], engine));
         }
 
         // Specific user 模式
@@ -1568,6 +1575,7 @@ router.post('/storage/inspect-any', requireAdminMiddleware, async (request, resp
             target: { type: 'user', handle: target },
             user: pseudoUser,
             adminSettings,
+            engine,
         });
         // pure lib 默认 target.handle:null · 这里补齐当前 admin 指定的目标
         result.target = { type: 'user', handle: target };
