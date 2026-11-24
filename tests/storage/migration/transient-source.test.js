@@ -246,7 +246,6 @@ describe('materializeTransientSource — sqlite', () => {
     });
 });
 
-const MYSQL_ROOT_URL = process.env.LUKER_TEST_MYSQL_ROOT_URL || 'mysql://root:root@127.0.0.1:53306';
 const PG_ROOT_URL = process.env.LUKER_TEST_POSTGRES_URL || 'postgresql://luker:postgres@127.0.0.1:55432/luker_test';
 
 // mysql / pg tests: skip without local test DB. Both follow the same shape:
@@ -284,7 +283,7 @@ describeMysql('materializeTransientSource — mysql', () => {
                     dataRoot,
                     scratchHandle,
                     // Re-use the harness DB as the operator's scratch DB.
-                    scratchCreds: { mysqlUrl: `${MYSQL_ROOT_URL}/${srcHarness.dbName}` },
+                    scratchCreds: { mysqlUrl: srcHarness.url },
                 },
             );
             try {

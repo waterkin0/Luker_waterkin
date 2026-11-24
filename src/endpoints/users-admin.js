@@ -10,8 +10,6 @@ import yauzl from 'yauzl';
 import {
     getAdminSettings,
     saveAdminSettings,
-    getEffectiveUserQuotaBytes,
-    getDirectorySizeBytes,
 } from '../admin-settings.js';
 import { checkForNewContent, CONTENT_TYPES } from './content-manager.js';
 import {
@@ -29,6 +27,7 @@ import {
     resolvePath,
     enumerateAggregateRoot,
     enumerateAggregateCategory,
+    enumerateStorageAccounts,
     StorageInspectorError,
 } from '../storage/inspector.js';
 import { DEFAULT_USER, PUBLIC_DIRECTORIES } from '../constants.js';
@@ -61,6 +60,7 @@ import {
     getStorageEngine,
     initStorage,
     isReadOnly,
+    isStorageInitialized,
     setReadOnly,
 } from '../storage/index.js';
 import { FsEngine } from '../storage/engines/fs-engine.js';
@@ -74,6 +74,7 @@ import { WorldInfoRepo } from '../storage/repositories/world-info-repo.js';
 import { NamedDocRepo } from '../storage/repositories/named-doc-repo.js';
 import { GroupRepo } from '../storage/repositories/group-repo.js';
 import { StatsRepo } from '../storage/repositories/stats-repo.js';
+import { MigrationTargetError, isMigrationDatabaseTarget, previewMigrationTarget, protectMigrationTarget } from '../storage/migration/target-protection.js';
 import { MigrationRunner } from '../storage/migration/runner.js';
 import { acquireMigrationLock, releaseMigrationLock, makeHolderId, startHeartbeat, stopHeartbeat } from '../storage/migration/lock.js';
 import { persistStorageBackendToConfig, resolveStorageDbConfig } from '../storage/config-persistence.js';
@@ -333,10 +334,11 @@ router.post('/overview', requireAdminMiddleware, async (_request, response) => {
         /** @type {import('../users.js').User[]} */
         const users = await storage.values(x => x.key.startsWith(KEY_PREFIX));
 
-        const usersWithStats = await Promise.all(users.map(async user => {
-            const directories = getUserDirectories(user.handle);
-            const storageBytes = await getDirectorySizeBytes(directories.root);
-            const effectiveQuotaBytes = getEffectiveUserQuotaBytes(user, adminSettings);
+        const engine = isStorageInitialized() ? getStorageEngine() : undefined;
+        const usage = await enumerateStorageAccounts(users.map(user => ({ user, root: getUserDirectories(user.handle).root })), adminSettings, engine);
+        const storageEstimated = Boolean(engine && engine.kind !== 'fs');
+        const usersWithStats = users.map((user, index) => {
+            const quota = usage[index];
 
             return {
                 handle: user.handle,
@@ -345,11 +347,14 @@ router.post('/overview', requireAdminMiddleware, async (_request, response) => {
                 enabled: user.enabled,
                 password: Boolean(user.password),
                 created: user.created,
-                storageBytes: storageBytes,
-                storageQuotaBytes: effectiveQuotaBytes,
-                storageUsageRatio: effectiveQuotaBytes >= 0 ? storageBytes / Math.max(effectiveQuotaBytes, 1) : null,
+                storageBytes: quota.usedBytes,
+                storagePartial: quota.partial,
+                storageEstimated,
+                localQuotaUsedBytes: quota.localUsedBytes,
+                storageQuotaBytes: quota.quotaBytes ?? -1,
+                storageUsageRatio: quota.quotaBytes === null ? null : quota.localUsedBytes / Math.max(quota.quotaBytes, 1),
             };
-        }));
+        });
 
         usersWithStats.sort((x, y) => (x.created ?? 0) - (y.created ?? 0));
 
@@ -359,7 +364,9 @@ router.post('/overview', requireAdminMiddleware, async (_request, response) => {
             adminUsers: usersWithStats.filter(x => x.admin).length,
             protectedUsers: usersWithStats.filter(x => x.password).length,
             storageBytes: usersWithStats.reduce((acc, user) => acc + user.storageBytes, 0),
-            overQuotaUsers: usersWithStats.filter(x => x.storageQuotaBytes >= 0 && x.storageBytes > x.storageQuotaBytes).length,
+            storagePartial: usersWithStats.some(user => user.storagePartial),
+            storageEstimated,
+            overQuotaUsers: usersWithStats.filter(x => x.storageQuotaBytes >= 0 && x.localQuotaUsedBytes > x.storageQuotaBytes).length,
         };
 
         const security = {
@@ -1286,14 +1293,29 @@ router.post('/storage/sqlite/convert-chats', requireAdminMiddleware, async (requ
     return response.status(202).send({ ok: true });
 });
 
-router.post('/storage/migrate', requireAdminMiddleware, async (request, response) => {
+router.post('/storage/migrate/preflight', requireAdminMiddleware, storageMigrationHandler(true));
+router.post('/storage/migrate', requireAdminMiddleware, storageMigrationHandler(false));
+
+function storageMigrationHandler(preflight) {
+    return async (request, response) => {
+        const { status, data } = await runStorageMigration(request, preflight);
+        return response.status(status).send(data);
+    };
+}
+
+async function runStorageMigration(request, preflight) {
+    const reply = (data, status = 200) => ({ status, data });
     const targetMode = request.body?.targetMode;
+    const targetConfirmation = request.body?.targetConfirmation;
+    if (targetConfirmation != null && (typeof targetConfirmation.token !== 'string' || !['backup', 'proceed'].includes(targetConfirmation.action))) {
+        return reply({ error: 'invalid_target_confirmation', message: 'Invalid target database confirmation.' }, 400);
+    }
     const SUPPORTED_MODES = ['fs', 'sqlite', 'mysql', 'postgres'];
     if (!SUPPORTED_MODES.includes(targetMode)) {
-        return response.status(400).send({
+        return reply({
             error: 'invalid_target_mode',
             message: `targetMode must be one of: ${SUPPORTED_MODES.join(', ')}`,
-        });
+        }, 400);
     }
 
     // For shared-DB engines (mysql, postgres) the request body may carry
@@ -1315,48 +1337,30 @@ router.post('/storage/migrate', requireAdminMiddleware, async (request, response
     if (targetMode === 'mysql') {
         mysqlResolved = resolveDbConfig('mysql');
         if (!mysqlResolved) {
-            return response.status(400).send({
+            return reply({
                 error: 'mysql_config_missing',
                 message: 'mode=mysql requires storage.mysql.url (in request body or config.yaml)',
-            });
+            }, 400);
         }
     }
     if (targetMode === 'postgres') {
         postgresResolved = resolveDbConfig('postgres');
         if (!postgresResolved) {
-            return response.status(400).send({
+            return reply({
                 error: 'postgres_config_missing',
                 message: 'mode=postgres requires storage.postgres.url (in request body or config.yaml)',
-            });
+            }, 400);
         }
     }
     const mysqlConfig = mysqlResolved?.engine ?? null;
     const postgresConfig = postgresResolved?.engine ?? null;
 
-    const sourceMode = detectCurrentMode();
-    if (sourceMode === targetMode && _migrationState == null) {
-        return response.status(400).send({
-            error: 'already_in_target_mode',
-            currentMode: sourceMode,
-        });
-    }
-
-    const fingerprint = computeFingerprint({ targetMode, mysqlConfig, postgresConfig });
-    const decision = shouldResume(_migrationState, fingerprint);
-    if (decision.kind === 'conflict') {
-        return response.status(409).send({
-            error: 'migration_in_progress_different_target',
-            message: 'a retained migration state exists for a different target; POST /storage/migrate/reset to clear',
-            currentTargetMode: _migrationState.targetMode,
-        });
-    }
-
     const dataRoot = globalThis.DATA_ROOT;
     if (!dataRoot) {
-        return response.status(500).send({
+        return reply({
             error: 'data_root_missing',
             message: 'globalThis.DATA_ROOT is not set; server bootstrap incomplete',
-        });
+        }, 500);
     }
     const backupRoot = path.join(dataRoot, '_storage-migrations');
 
@@ -1370,10 +1374,10 @@ router.post('/storage/migrate', requireAdminMiddleware, async (request, response
     try {
         await acquireMigrationLock({ dataRoot, holderId: lockHolderId });
     } catch (lockErr) {
-        return response.status(409).send({
+        return reply({
             error: 'migration_locked',
             message: lockErr?.message || String(lockErr),
-        });
+        }, 409);
     }
 
     // Heartbeat (spec §4.5): a real migration can run well past the 60s
@@ -1384,27 +1388,42 @@ router.post('/storage/migrate', requireAdminMiddleware, async (request, response
     // 409 return) and stopped in the matching `finally` below.
     let heartbeat = null;
     let destEngine;
+    let targetBackupPath = _migrationState?.targetBackupPath ?? null;
     // Report an active migration during setup and until the lock is released.
     _migrationActive = true;
     try {
         heartbeat = startHeartbeat({ dataRoot, holderId: lockHolderId });
 
+        const sourceMode = detectCurrentMode();
+        if (sourceMode === targetMode && _migrationState == null) {
+            return reply({
+                error: 'already_in_target_mode',
+                currentMode: sourceMode,
+            }, 400);
+        }
+
+        const fingerprint = computeFingerprint({ targetMode, mysqlConfig, postgresConfig });
+        const decision = shouldResume(_migrationState, fingerprint);
+        if (decision.kind === 'conflict') {
+            return reply({
+                error: 'migration_in_progress_different_target',
+                message: 'a retained migration state exists for a different target; POST /storage/migrate/reset to clear',
+                currentTargetMode: _migrationState.targetMode,
+            }, 409);
+        }
+
         const handles = await getAllUserHandles();
-        if (decision.kind === 'fresh') {
-            _migrationState = createState({
-                targetMode, fingerprint, handles, now: new Date().toISOString(),
-            });
-        } else {
+        if (decision.kind === 'resume') {
             // Resume: detect users registered since the original attempt to avoid
             // silently dropping them on the dest swap. Operator must reset and retry.
             const knownHandles = new Set(Object.keys(_migrationState.perUser));
             const newHandles = handles.filter(h => !knownHandles.has(h));
             if (newHandles.length > 0) {
-                return response.status(409).send({
+                return reply({
                     error: 'migration_handles_changed',
                     message: 'new users registered since the original migration attempt; POST /storage/migrate/reset and retry',
                     newHandles,
-                });
+                }, 409);
             }
         }
 
@@ -1417,6 +1436,20 @@ router.post('/storage/migrate', requireAdminMiddleware, async (request, response
             destEngine = new MysqlEngine(mysqlConfig);
         } else {
             destEngine = new PgEngine(postgresConfig);
+        }
+
+        if (decision.kind === 'fresh' && isMigrationDatabaseTarget(targetMode)) {
+            const options = { engine: destEngine, handles, dataRoot, backupRoot, fingerprint };
+            const target = await previewMigrationTarget(options);
+            if (preflight) return reply({ ok: true, resuming: false, target });
+            const backup = await protectMigrationTarget(options, target, targetConfirmation);
+            targetBackupPath = backup?.directory ?? null;
+        } else if (preflight) {
+            return reply({ ok: true, resuming: decision.kind === 'resume', target: null, targetBackupPath });
+        }
+        if (decision.kind === 'fresh') {
+            _migrationState = createState({ targetMode, fingerprint, handles, now: new Date().toISOString() });
+            _migrationState.targetBackupPath = targetBackupPath;
         }
 
         const runner = new MigrationRunner({
@@ -1469,16 +1502,14 @@ router.post('/storage/migrate', requireAdminMiddleware, async (request, response
         }
 
         if (!isAllDone(_migrationState)) {
-            if (destEngine?.close) {
-                try { await destEngine.close(); } catch { /* best-effort */ }
-            }
-            return response.status(500).send({
+            return reply({
                 ok: false,
                 perUser: _migrationState.perUser,
+                targetBackupPath,
                 durationMs: Date.now() - startedAt,
                 currentMode: sourceMode,
                 message: 'one or more users failed to migrate; source engine retained, run POST /storage/migrate again to resume',
-            });
+            }, 500);
         }
 
         // All users done — swap engine + persist config.
@@ -1509,37 +1540,38 @@ router.post('/storage/migrate', requireAdminMiddleware, async (request, response
             console.error('Storage config persist failed:', persistResult.error);
         }
 
-        return response.send({
+        return reply({
             ok: true,
             perUser: finalPerUser,
+            targetBackupPath,
             durationMs: Date.now() - startedAt,
             currentMode: targetMode,
             configPersisted: persistResult.ok,
             configPersistError: persistResult.ok ? undefined : persistResult.error,
         });
     } catch (err) {
-        console.error('Storage migration failed:', err);
-        if (destEngine?.close) {
-            try { await destEngine.close(); } catch { /* best-effort */ }
+        if (err instanceof MigrationTargetError) {
+            if (err.status >= 500) console.error('Storage migration target check failed:', err.code, err.cause?.code ?? err.cause?.name);
+            return reply({ error: err.code, message: err.message, target: err.preview, targetBackupPath: err.targetBackupPath }, err.status);
         }
-        return response.status(500).send({
+        console.error('Storage migration failed:', err);
+        return reply({
             error: 'migration_error',
             message: err?.message || String(err),
-        });
+            targetBackupPath,
+        }, 500);
     } finally {
-        // Always release the lock, whether the migration ran to completion,
-        // returned a 500 partial-failure, threw, or short-circuited via an
-        // early `return response.status(...)` from inside the try. Release
-        // is conditional on holder match so it's safe even in the
-        // pathological case of a TTL-eviction overlap.
+        // Close the temporary destination engine and release the lock before
+        // the handler responds, so confirmation can immediately follow preflight.
         //
         // Stop the heartbeat first — clearing the interval before release
         // means we can't race ourselves (a tick already fired but mid-acquire
         // would re-write the lockfile after release rms it). `stopHeartbeat`
         // is null-safe so this is fine even if we never got that far.
         try {
+            if (destEngine?.close) await destEngine.close();
+        } catch { /* best-effort */ } finally {
             stopHeartbeat(heartbeat);
-        } finally {
             try {
                 await releaseMigrationLock({ dataRoot, holderId: lockHolderId });
             } finally {
@@ -1547,7 +1579,7 @@ router.post('/storage/migrate', requireAdminMiddleware, async (request, response
             }
         }
     }
-});
+}
 
 router.post('/storage/migrate/reset', requireAdminMiddleware, async (request, response) => {
     if (request.body?.confirm !== true) {
@@ -1594,6 +1626,7 @@ router.post('/storage/inspect-any', requireAdminMiddleware, async (request, resp
         }
         const pathArr = Array.isArray(rawPath) ? rawPath : [];
         const adminSettings = await getAdminSettings();
+        const engine = isStorageInitialized() ? getStorageEngine() : undefined;
 
         if (target === '__all__') {
             // Aggregate 模式
@@ -1610,10 +1643,10 @@ router.post('/storage/inspect-any', requireAdminMiddleware, async (request, resp
                 return { handle: h, root: dirs.root };
             });
             if (pathArr.length === 0) {
-                return response.json(await enumerateAggregateRoot(users, adminSettings));
+                return response.json(await enumerateAggregateRoot(users, adminSettings, engine));
             }
             // L1 aggregate(单类别下的用户 top 排列)
-            return response.json(await enumerateAggregateCategory(users, pathArr[0]));
+            return response.json(await enumerateAggregateCategory(users, pathArr[0], engine));
         }
 
         // Specific user 模式
@@ -1629,6 +1662,7 @@ router.post('/storage/inspect-any', requireAdminMiddleware, async (request, resp
             target: { type: 'user', handle: target },
             user: pseudoUser,
             adminSettings,
+            engine,
         });
         // pure lib 默认 target.handle:null · 这里补齐当前 admin 指定的目标
         result.target = { type: 'user', handle: target };

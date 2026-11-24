@@ -38,6 +38,7 @@ import { PgEngine } from '../engines/postgres-engine.js';
 import { ENGINE_DUMP_ENTRY, ENGINE_META_ENTRY, SCRATCH_HANDLE_PREFIX } from '../engine-backup-entries.js';
 import { USER_DIRECTORY_TEMPLATE } from '../../constants.js';
 import { CrossModeScratchConnectionError } from './cross-mode-errors.js';
+import { openEngineDumpStream } from './engine-dump-stream.js';
 
 /**
  * @typedef {object} TransientSource
@@ -398,44 +399,6 @@ function extractZipTreeToScratch(zipPath, scratchRoot) {
  * Open a read stream over the ZIP's `_engine_dump.bin` entry, or resolve to
  * null when the entry is absent.
  */
-function openEngineDumpStream(zipPath) {
-    return new Promise((resolve, reject) => {
-        yauzl.open(zipPath, { lazyEntries: true, decodeStrings: true }, (openErr, zipfile) => {
-            if (openErr) return reject(openErr);
-            let settled = false;
-            zipfile.readEntry();
-            zipfile.on('entry', (entry) => {
-                if (entry.fileName !== ENGINE_DUMP_ENTRY) {
-                    zipfile.readEntry();
-                    return;
-                }
-                zipfile.openReadStream(entry, (streamErr, readStream) => {
-                    if (settled) return;
-                    settled = true;
-                    if (streamErr) {
-                        try { zipfile.close(); } catch { /* best-effort */ }
-                        return reject(streamErr);
-                    }
-                    // Keep the zipfile alive until the consumer drains the
-                    // stream; close it on stream end / error.
-                    readStream.on('end', () => { try { zipfile.close(); } catch { /* ignore */ } });
-                    readStream.on('error', () => { try { zipfile.close(); } catch { /* ignore */ } });
-                    resolve(readStream);
-                });
-            });
-            zipfile.on('end', () => {
-                if (!settled) {
-                    settled = true;
-                    resolve(null);
-                }
-            });
-            zipfile.on('error', (err) => {
-                if (!settled) { settled = true; reject(err); }
-            });
-        });
-    });
-}
-
 /**
  * Extract `_engine_dump.bin` from the ZIP and write it to `destPath`.
  * Returns true if the entry was found and written, false otherwise.

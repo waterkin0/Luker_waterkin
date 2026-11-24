@@ -1,12 +1,14 @@
 # Storage Inspector
 
-Luker has two storage inspectors: one for the server-side data directory of an account, one for the current browser's local storage. Both live under **User Settings → Account** and share the same layout: a quota row, a stacked usage bar, a legend, and a drill-down list.
+Luker has storage inspectors for the account's server-side data and the current browser's local storage. Both live under **User Settings → Account** and show a quota row, a usage bar, a legend, and a drill-down list.
 
 ## Server-Side Storage Inspector
 
 **Entry:** User Settings → Account → **Storage Inspector**
 
-It groups an account's disk usage into ten categories: Chats, Characters, Worldbooks, Images, Attachments, Presets, Extensions, Vectors, Backups, and Other. Click a category to see individual files.
+It groups an account's storage usage into ten categories. Chats includes character conversations, group conversations, and their plugin state. Click a category to see its breakdown.
+
+With SQLite, MySQL, or PostgreSQL, database sizes are estimated from the stored data. SQLite's file size, including journal files, is shown separately. Disk files left over from a storage migration appear under Other. When a quota is set, Luker measures it against the account's local disk usage.
 
 The inspector is read-only. Delete through the matching UI instead: chats in the chat panel, characters in the character list. Sensitive files such as `secrets.json` show their size only.
 

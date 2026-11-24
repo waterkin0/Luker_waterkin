@@ -53,6 +53,7 @@ export async function makeTempMysqlEngineHarness() {
         kind: 'mysql',
         handle: 'u',
         dbName,
+        url,
         dataRoot: stubRoot,
         backupRoot,
         charsDir: dirs.characters,

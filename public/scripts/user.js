@@ -1246,13 +1246,16 @@ export async function startSqliteChatUpgrade() {
  * Migrates all user data to another storage backend.
  * @param {string} targetMode fs, sqlite, mysql or postgres
  * @param {object} [dbCreds] Connection overrides from buildStorageBackendCreds()
+ * @param {object} [options] Preflight or execution options
+ * @param {boolean} [options.preflight] Request a read-only preview
+ * @param {{token: string, action: 'backup'|'proceed'}} [options.targetConfirmation] Decision for the previewed target
  * @returns {Promise<{ok: boolean, status: number, data: any}>} The server's report, also when it failed
  */
-export async function triggerStorageBackendMigration(targetMode, dbCreds = {}) {
-    const body = { targetMode };
+export async function triggerStorageBackendMigration(targetMode, dbCreds = {}, options = {}) {
+    const body = { targetMode, targetConfirmation: options.targetConfirmation };
     if (targetMode === 'mysql' && dbCreds.mysql) body.mysql = dbCreds.mysql;
     if (targetMode === 'postgres' && dbCreds.postgres) body.postgres = dbCreds.postgres;
-    const response = await fetch('/api/users/storage/migrate', {
+    const response = await fetch(options.preflight ? '/api/users/storage/migrate/preflight' : '/api/users/storage/migrate', {
         method: 'POST',
         headers: getRequestHeaders(),
         body: JSON.stringify(body),

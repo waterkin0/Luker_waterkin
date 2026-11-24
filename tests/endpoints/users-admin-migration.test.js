@@ -22,6 +22,7 @@ jest.unstable_mockModule('../../src/storage/index.js', () => ({
     getStorageEngine: () => mockState.engine ?? ({ kind: 'fs', close: async () => {} }),
     initStorage: async () => { mockState.initStorageCalled = true; },
     isReadOnly: () => false,
+    isStorageInitialized: () => true,
     setReadOnly: () => {},
     // Stubs for names destructured by content-manager.js (transitively imported
     // via users-admin.js). The /storage/* routes under test never invoke
@@ -67,14 +68,19 @@ jest.unstable_mockModule('../../src/storage/migration/runner.js', () => ({
 jest.unstable_mockModule('../../src/storage/engines/fs-engine.js', () => ({
     FsEngine: class { constructor() { this.kind = 'fs'; } async close() {} },
 }));
+class EmptyDatabaseTarget {
+    inspectMigrationTarget() { return { identity: this.kind, users: [] }; }
+    async close() {}
+}
+
 jest.unstable_mockModule('../../src/storage/engines/sqlite-engine.js', () => ({
-    SqliteEngine: class { constructor() { this.kind = 'sqlite'; } async close() {} },
+    SqliteEngine: class extends EmptyDatabaseTarget { kind = 'sqlite'; },
 }));
 jest.unstable_mockModule('../../src/storage/engines/mysql-engine.js', () => ({
-    MysqlEngine: class { constructor() { this.kind = 'mysql'; } async close() {} },
+    MysqlEngine: class extends EmptyDatabaseTarget { kind = 'mysql'; },
 }));
 jest.unstable_mockModule('../../src/storage/engines/postgres-engine.js', () => ({
-    PgEngine: class { constructor() { this.kind = 'postgres'; } async close() {} },
+    PgEngine: class extends EmptyDatabaseTarget { kind = 'postgres'; },
 }));
 
 jest.unstable_mockModule('../../src/storage/repositories/chat-repo.js', () => ({ ChatRepo: class {} }));

@@ -2,9 +2,9 @@
 // security, auth & limits, announcements, server plugins, config, storage backend and storage.
 import { t, translate } from './i18n.js';
 import { ic, esc } from './luker-window.js';
-import { POPUP_TYPE, callGenericPopup } from './popup.js';
+import { POPUP_RESULT, POPUP_TYPE, callGenericPopup } from './popup.js';
 import { ensureImageFormatSupported, getBase64Async, humanFileSize } from './utils.js';
-import { mountStorageInspector } from './storage-inspector.js';
+import { formatStorageUsage, mountStorageInspector } from './storage-inspector.js';
 import { formatAnnouncementBody } from './announcements.js';
 import { buildStorageBackendCreds } from './admin-storage-backend.js';
 import { openDataWindow } from './data-window.js';
@@ -43,6 +43,15 @@ import {
 
 const MB = 1024 * 1024;
 const BACKEND_MODES = ['fs', 'sqlite', 'mysql', 'postgres'];
+
+function formatAdminStorage(user, showQuota = false) {
+    const used = formatStorageUsage(user.storageBytes, user.storagePartial, user.storageEstimated);
+    if (!showQuota) return used;
+    if (user.storageQuotaBytes < 0) return `${used} / ${t`Unlimited`}`;
+    const limit = humanFileSize(user.storageQuotaBytes);
+    if (user.localQuotaUsedBytes == null || (!user.storagePartial && user.localQuotaUsedBytes === user.storageBytes)) return `${used} / ${limit}`;
+    return `${used} · ${t`Local quota: ${humanFileSize(user.localQuotaUsedBytes)} / ${limit}`}`;
+}
 
 const adminTitles = () => ({
     users: t`User management`,
@@ -85,7 +94,7 @@ const adminHelp = () => ({
     ],
     adminConfig: [t`Changes are validated as YAML before save. Some settings may require backend restart.`],
     adminBackend: [
-        translate('This will copy ALL user data to the target backend and switch the live server to it. A backup is preserved at <dataRoot>/_storage-migrations/ and is NEVER auto-deleted.', 'storageBackendMigrationWarning'),
+        translate('This copies all users to the target backend. Source snapshots are for rollback. If you choose to back up existing target data, that backup is kept separately.', 'storageBackendMigrationWarning'),
         translate('MySQL and PostgreSQL share a single schema across users (rows are keyed by handle). When switching to or from a shared backend, the other backend\'s data is left on disk untouched but becomes invisible until you switch back.', 'storageBackendSharedDbWarning'),
         translate('Leave the URL blank to use the value already set in config.yaml (storage.mysql.url / storage.postgres.url).', 'storageBackendDbConfigHint'),
     ],
@@ -242,6 +251,7 @@ export class AdminPages {
         this.filter = 'all';
         this.busy = new Set();
         this.migrating = false;
+        this.checkingMigrationTarget = false;
         this.startingSqliteUpgrade = false;
         this.migrateResult = null;
         this.pollTimer = null;
@@ -727,7 +737,7 @@ export class AdminPages {
         const used = (this.need('overview').data?.users || []).find(x => x.handle === tp.handle);
         const radio = (mode, label) => `<button class="dw-radio${tp.mode === mode ? ' on' : ''}" data-act="adm-quota-mode" data-mode="${mode}"><span class="dw-ring"></span><span>${label}</span></button>`;
         return `
-            ${used ? `<div class="dw-list"><div class="dw-setrow"><span>${t`Used`}</span><span class="dw-setrow-val">${esc(humanFileSize(used.storageBytes || 0))} / ${esc(used.storageQuotaBytes >= 0 ? humanFileSize(used.storageQuotaBytes) : t`Unlimited`)}</span></div></div>` : ''}
+            ${used ? `<div class="dw-list"><div class="dw-setrow"><span>${t`Used`}</span><span class="dw-setrow-val">${esc(formatAdminStorage(used, true))}</span></div></div>` : ''}
             <div class="dw-radios">${radio('default', t`Default`)}${radio('custom', t`Custom`)}</div>
             ${tp.mode === 'custom' ? `<div class="dw-list"><div class="dw-setrow"><span>${t`Quota`}</span>
                 <span class="dw-num"><input class="dw-inp num" type="number" min="0" step="1" data-model="top.mb" value="${esc(tp.mb)}"><span class="dw-unit">MB</span></span></div></div>` : ''}
@@ -860,7 +870,7 @@ export class AdminPages {
                 ${tile(t`Enabled`, tot.enabledUsers ?? 0)}
                 ${tile(t`Admins`, tot.adminUsers ?? 0)}
                 ${tile(t`Password protected`, tot.protectedUsers ?? 0)}
-                ${tile(t`Total storage`, humanFileSize(tot.storageBytes ?? 0))}
+                ${tile(t`Total storage`, formatAdminStorage(tot))}
                 ${tile(t`Over quota`, tot.overQuotaUsers ?? 0, tot.overQuotaUsers > 0)}
                 ${tile(t`Default quota`, Number.isFinite(quota) && quota >= 0 ? humanFileSize(quota) : t`Unlimited`)}
             </div>
@@ -883,7 +893,7 @@ export class AdminPages {
                     </div>
                     ${ratio !== null ? `<div class="dw-adm-meter${over ? ' bad' : ''}"><i style="width:${Math.min(100, ratio * 100).toFixed(1)}%"></i></div>` : ''}
                 </div>
-                <span class="dw-adm-size">${esc(humanFileSize(u.storageBytes || 0))} / ${esc(u.storageQuotaBytes >= 0 ? humanFileSize(u.storageQuotaBytes) : t`Unlimited`)}</span>
+                <span class="dw-adm-size">${esc(formatAdminStorage(u, true))}</span>
             </button>`;
     }
 
@@ -1301,7 +1311,7 @@ export class AdminPages {
         const tp = this.top;
         tp.db ??= { mysqlUrl: '', mysqlPoolSize: '', postgresUrl: '', postgresPoolSize: '' };
         const running = this.migrating || s.migrationInProgress;
-        const locked = running || this.startingSqliteUpgrade || s.readOnly || s.sqliteChatUpgrade?.running;
+        const locked = running || this.checkingMigrationTarget || this.startingSqliteUpgrade || s.readOnly || s.sqliteChatUpgrade?.running;
         const retainedState = s.state;
         if (tp.target === s.currentMode) tp.target = null;
         if (retainedState && !tp.target) tp.target = retainedState.targetMode;
@@ -1416,7 +1426,8 @@ export class AdminPages {
         const d = r.data || {};
         const lines = [];
         if (typeof d.durationMs === 'number') lines.push(`${t`Duration:`} ${d.durationMs}ms`);
-        if (d.message) lines.push(d.message);
+        if (d.message) lines.push(translate(d.message));
+        if (d.targetBackupPath) lines.push(t`Target backup: ${d.targetBackupPath}`);
         if (d.configPersisted === false && d.configPersistError) lines.push(t`Could not save to config.yaml: ${d.configPersistError}`);
         if (d.perUser) {
             lines.push('');
@@ -1430,7 +1441,7 @@ export class AdminPages {
                 if (backupPath) lines.push(`  backup: ${backupPath}`);
             }
         }
-        const text = r.ok ? t`Migration complete.` : (d.message || t`Migration failed for one or more users. Source backend retained.`);
+        const text = r.ok ? t`Migration complete.` : (d.message ? translate(d.message) : t`Migration failed for one or more users. Source backend retained.`);
         return `<div class="dw-banner${r.ok ? '' : ' error'}">${ic(r.ok ? 'check' : 'x')}<span>${esc(text)}</span><button class="dw-btn sm ghost" data-act="adm-migrate-x">${ic('x')}</button></div>
             ${lines.length ? `<pre class="dw-snap-pre">${esc(lines.join('\n'))}</pre>` : ''}`;
     }
@@ -1482,37 +1493,94 @@ export class AdminPages {
         }
     }
 
+    async chooseTargetBackup(preview) {
+        const title = t`The target database already has data`;
+        if (!preview.affected.length) {
+            const ok = await this.w.confirm({
+                title,
+                text: t`The target has data for ${preview.otherAccountCount} accounts outside this migration.`,
+                ok: t`Migrate Now`,
+                danger: true,
+            });
+            return ok ? 'proceed' : null;
+        }
+        const rows = preview.affected.map(({ handle, categories }) => {
+            const count = categories.reduce((total, category) => total + category.count, 0);
+            return `<li>${esc(handle)} · ${esc(t`${count} existing rows`)}</li>`;
+        }).join('');
+        const others = preview.otherAccountCount
+            ? '<p>' + esc(t`${preview.otherAccountCount} other accounts have data and are outside this migration.`) + '</p>' : '';
+        const warning = t`Matching records for these accounts may be overwritten. You can save a backup of their existing target data before migrating.`;
+        const result = await callGenericPopup(
+            `<h3>${esc(title)}</h3><p>${esc(warning)}</p><ul>${rows}</ul>${others}`,
+            POPUP_TYPE.CONFIRM,
+            '',
+            {
+                okButton: t`Back up target and migrate`,
+                cancelButton: t`Cancel`,
+                defaultResult: POPUP_RESULT.AFFIRMATIVE,
+                customButtons: [{ text: t`Migrate without target backup`, result: POPUP_RESULT.CUSTOM1 }],
+                leftAlign: true,
+            },
+        );
+        if (result === POPUP_RESULT.AFFIRMATIVE) return 'backup';
+        if (result === POPUP_RESULT.CUSTOM1) return 'proceed';
+        return null;
+    }
+
     async migrateGo() {
+        if (this.migrating || this.checkingMigrationTarget) return;
         const tp = this.top;
         const target = tp.target;
         if (!target) return this.w.toast(t`Select a target backend mode.`, true);
-        const resuming = Boolean(this.res.backend?.data?.state);
-        const ok = await this.w.confirm({
-            title: resuming ? t`Resume this incomplete migration?` : t`Switch to ${modeLabel(target)}?`,
-            text: resuming
-                ? t`Resume with the same target and connection details. Completed users will be skipped; users that did not finish will be retried.`
-                : t`Migrate ALL user data to ${target}? A backup will be saved permanently under the data-root _storage-migrations directory. This may take several minutes for large installs and the server will reject writes until it finishes.`,
-            ok: resuming ? t`Resume Migration` : t`Migrate Now`,
-            danger: true,
-        });
-        if (!ok) return;
-        this.migrating = true;
-        this.migrateResult = null;
+        const creds = buildStorageBackendCreds(target, tp.db);
+        this.checkingMigrationTarget = true;
         this.redraw();
-        this.watchMigration();
         try {
-            const response = await triggerStorageBackendMigration(target, buildStorageBackendCreds(target, tp.db));
+            const checked = await triggerStorageBackendMigration(target, creds, { preflight: true });
+            if (!checked.ok) {
+                this.migrateResult = { ok: false, data: checked.data };
+                this.w.toast(translate(checked.data?.message || 'Migration failed.'), true);
+                return;
+            }
+            const { resuming, target: preview } = checked.data;
+            let targetConfirmation;
+            if (preview?.hasData) {
+                const action = await this.chooseTargetBackup(preview);
+                if (!action) return;
+                targetConfirmation = { token: preview.token, action };
+            } else {
+                const ok = await this.w.confirm({
+                    title: resuming ? t`Resume this incomplete migration?` : t`Switch to ${modeLabel(target)}?`,
+                    text: resuming
+                        ? t`Resume with the same target and connection details. Completed users will be skipped; users that did not finish will be retried.`
+                        : t`Migrate all user data to ${target}? The server will reject writes until the migration finishes.`,
+                    ok: resuming ? t`Resume Migration` : t`Migrate Now`,
+                    danger: true,
+                });
+                if (!ok) return;
+                if (preview) targetConfirmation = { token: preview.token, action: 'proceed' };
+            }
+            this.migrating = true;
+            this.migrateResult = null;
+            this.redraw();
+            this.watchMigration();
+            const response = await triggerStorageBackendMigration(target, creds, { targetConfirmation });
             this.migrateResult = { ok: response.ok && response.data?.ok, data: response.data || { message: t`Migration failed.` } };
-            this.w.toast(this.migrateResult.ok ? t`Migration complete.` : (response.data?.message || t`Migration failed for one or more users. Source backend retained.`), !this.migrateResult.ok);
+            this.w.toast(this.migrateResult.ok ? t`Migration complete.`
+                : translate(response.data?.message || 'Migration failed for one or more users. Source backend retained.'), !this.migrateResult.ok);
         } catch (err) {
             this.migrateResult = { ok: false, data: { message: errText(err) } };
             this.w.toast(errText(err) || t`Migration failed.`, true);
         } finally {
-            this.migrating = false;
-            clearTimeout(this.pollTimer);
-            this.pollTimer = null;
-            await this.load('backend');
-            tp.target = this.res.backend?.data?.state?.targetMode ?? null;
+            this.checkingMigrationTarget = false;
+            if (this.migrating) {
+                this.migrating = false;
+                clearTimeout(this.pollTimer);
+                this.pollTimer = null;
+                await this.load('backend');
+                tp.target = this.res.backend?.data?.state?.targetMode ?? (this.migrateResult?.ok ? null : target);
+            }
             this.redraw();
         }
     }
@@ -1557,15 +1625,15 @@ export class AdminPages {
     storagePicker() {
         const q = String(this.top.query || '').trim().toLowerCase();
         const users = (this.res.overview?.data?.users || []).filter(u => !q || u.handle.toLowerCase().includes(q));
-        const total = (this.res.overview?.data?.users || []).reduce((n, u) => n + (u.storageBytes || 0), 0);
+        const totals = this.res.overview?.data?.totals;
         const row = (target, icon, name, size, tags = '') => `
             <button class="dw-adm-row" data-act="adm-storage-open" data-target="${esc(target)}">
                 <span class="dw-card-icon">${ic(icon)}</span>
                 <div class="dw-adm-row-main"><div class="dw-card-title"><span class="dw-card-name">${esc(name)}</span>${tags}</div></div>
-                <span class="dw-adm-size">${esc(humanFileSize(size))}</span>${ic('chev', 'dw-adm-chev')}
+                <span class="dw-adm-size">${esc(size)}</span>${ic('chev', 'dw-adm-chev')}
             </button>`;
-        return row('__all__', 'users', t`All Users`, total)
-            + users.map(u => row(u.handle, 'user', u.handle, u.storageBytes ?? 0,
+        return row('__all__', 'users', t`All Users`, formatAdminStorage(totals ?? {}))
+            + users.map(u => row(u.handle, 'user', u.handle, formatAdminStorage(u),
                 `${u.admin ? `<span class="dw-pilltag is-ok">${t`Admin`}</span>` : ''}${u.enabled === false ? `<span class="dw-pilltag is-bad">${t`Disabled`}</span>` : ''}`)).join('');
     }
 

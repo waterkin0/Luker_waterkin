@@ -109,6 +109,7 @@ export function serializeStatus(state, now) {
     const staleSeconds = Math.max(0, Math.floor((nowMs - lastMs) / 1000));
     return {
         targetMode: state.targetMode,
+        targetBackupPath: state.targetBackupPath ?? null,
         startedAt: state.startedAt,
         lastProgressAt: state.lastProgressAt,
         staleSeconds,

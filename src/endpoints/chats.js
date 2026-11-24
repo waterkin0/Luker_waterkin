@@ -168,7 +168,9 @@ function backupRowChat(repo, handle, charDir, name, directory, options = {}) {
         pendingRowBackups.set(key, () => backupChat(directory, backupName, write));
         rowBackupDrain ??= drainRowBackups();
     });
-    schedule(repo.createRowChatBackupWriter(handle, charDir, name, options));
+    const write = repo.createRowChatBackupWriter(handle, charDir, name, options)
+        ?? (file => repo.editRowChat(handle, charDir, name, null, chat => writeSqlChatBackup(file, chat), options));
+    schedule(write);
 }
 
 async function drainRowBackups() {
@@ -187,6 +189,27 @@ async function drainRowBackups() {
 export async function flushRowChatBackups() {
     for (const { fn } of rowBackupFunctions.values()) fn.flush?.();
     await rowBackupDrain;
+}
+
+async function writeSqlChatBackup(file, chat) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const temp = `${file}.${randomUUID()}.tmp`;
+    const fd = fs.openSync(temp, 'wx');
+    try {
+        try {
+            fs.writeFileSync(fd, JSON.stringify({
+                ...chat.header,
+                chat_metadata: applyIntegrityToMetadata(chat.header.chat_metadata, chat.integrity),
+            }));
+            for await (const { doc } of chat.messageDocuments()) fs.writeFileSync(fd, `\n${doc}`);
+        } finally {
+            fs.closeSync(fd);
+        }
+        fs.renameSync(temp, file);
+        return true;
+    } finally {
+        fs.rmSync(temp, { force: true });
+    }
 }
 
 /**
@@ -1737,9 +1760,9 @@ function buildIdempotentMessagePatchOperations(currentMessages, operations) {
 }
 
 async function appendToRowChat(repo, handle, charDir, name, messages, expected, filePath, incomingId, chatMetadata, options) {
-    const result = await repo.editRowChat?.(handle, charDir, name, expected, (chat, write, created) => {
-        if (created) return { appended: messages.length, created, integrity: write(chat.header, { append: messages }) };
-        const last = chat.messageCount ? chat.readMessage(chat.messageCount - 1) : null;
+    const result = await repo.editRowChat?.(handle, charDir, name, expected, async (chat, write, created) => {
+        if (created) return { appended: messages.length, created, integrity: await write(chat.header, { append: messages }) };
+        const last = chat.messageCount ? await chat.readMessage(chat.messageCount - 1) : null;
         const previous = isChatMessageLike(last) ? stripLukerGenerationIdFromMessage(last) : null;
         const lastId = filePath ? readLastChatGenerationId(filePath) : '';
         let skipped = 0;
@@ -1757,7 +1780,7 @@ async function appendToRowChat(repo, handle, charDir, name, messages, expected, 
             created: false,
             skipped,
             matched_existing_generation_id: matchedId,
-            integrity: accepted.length ? write(chat.header, { append: accepted }) : chat.integrity,
+            integrity: accepted.length ? await write(chat.header, { append: accepted }) : chat.integrity,
         };
     }, options, () => createChatHeader(chatMetadata));
     if (result?.appended && incomingId && filePath) writeLastChatGenerationId(filePath, incomingId);
@@ -1765,7 +1788,7 @@ async function appendToRowChat(repo, handle, charDir, name, messages, expected, 
 }
 
 function patchRowChat(repo, handle, charDir, name, expected, operations, chatMetadata, options = {}) {
-    return repo.editRowChat?.(handle, charDir, name, expected, (chat, write) => {
+    return repo.editRowChat?.(handle, charDir, name, expected, async (chat, write) => {
         const group = !!options.isGroup;
         if (!operations.length) return { applied: 0, total_messages: 0, integrity: chat.integrity };
         const messagePatch = !group || operations.every(op => typeof op?.path === 'string'
@@ -1780,11 +1803,11 @@ function patchRowChat(repo, handle, charDir, name, expected, operations, chatMet
             ...chatMetadata,
         };
         const apply = (body, ops) => applyJsonPatch(body, ops, true, false).newDocument;
-        let changes = messageOps && planMessagePatch(chat, messageOps, apply);
+        let changes = messageOps && await planMessagePatch(chat, messageOps, apply);
         let applied = operations.length;
         let count = chat.messageCount;
         if (!changes) {
-            const body = chat.readBody();
+            const body = await chat.readBody();
             let patched;
             if (messagePatch) {
                 const rewritten = buildIdempotentMessagePatchOperations(body, operations);
@@ -1798,14 +1821,14 @@ function patchRowChat(repo, handle, charDir, name, expected, operations, chatMet
             changes = replaceChangedMessages(body, patched);
             count = patched.length;
         }
-        return { applied, total_messages: count, integrity: write(header, changes) };
+        return { applied, total_messages: count, integrity: await write(header, changes) };
     }, options);
 }
 
 function editRowChatMetadata(repo, handle, charDir, name, expected, edit, options) {
-    return repo.editRowChat?.(handle, charDir, name, expected, (chat, write) => {
+    return repo.editRowChat?.(handle, charDir, name, expected, async (chat, write) => {
         const header = { ...chat.header, chat_metadata: edit(chat.header.chat_metadata ?? {}) };
-        return { total_messages: chat.messageCount, integrity: write(header), created: false };
+        return { total_messages: chat.messageCount, integrity: await write(header), created: false };
     }, options);
 }
 
@@ -3095,7 +3118,7 @@ router.post('/state/patch', async function (request, response) {
             const state = (_.isObjectLike(existing) && !Array.isArray(existing)) ? existing : {};
             const result = applyChatStatePatch(state, operations);
             await tx.putChatState(repoKeyForEngine, namespace, result.state);
-            return { applied: result.applied, created: !existed, rowStorage: !!tx.getRowChat?.(repoKeyForEngine) };
+            return { applied: result.applied, created: !existed, rowStorage: !!await tx.getRowChat?.(repoKeyForEngine) };
         });
 
         // State-only mutations don't change the chat document itself, but we

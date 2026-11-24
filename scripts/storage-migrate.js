@@ -32,12 +32,14 @@ function parseArgs(argv) {
         to: null,
         handle: null,
         dryRun: false,
+        targetAction: null,
         help: false,
         mysqlUrl: null,
         mysqlPoolSize: null,
         postgresUrl: null,
         postgresPoolSize: null,
         fromZip: null,
+        convertChatMessages: false,
         mode: null,
     };
     for (let i = 2; i < argv.length; i++) {
@@ -47,11 +49,16 @@ function parseArgs(argv) {
         else if (arg === '--to') args.to = argv[++i];
         else if (arg === '--handle') args.handle = argv[++i];
         else if (arg === '--dry-run') args.dryRun = true;
-        else if (arg === '--mysql-url') args.mysqlUrl = argv[++i];
+        else if (arg === '--backup-target' || arg === '--allow-existing-target') {
+            const action = arg === '--backup-target' ? 'backup' : 'proceed';
+            if (args.targetAction && args.targetAction !== action) throw new Error('Choose either --backup-target or --allow-existing-target.');
+            args.targetAction = action;
+        } else if (arg === '--mysql-url') args.mysqlUrl = argv[++i];
         else if (arg === '--mysql-pool-size') args.mysqlPoolSize = Number(argv[++i]);
         else if (arg === '--postgres-url') args.postgresUrl = argv[++i];
         else if (arg === '--postgres-pool-size') args.postgresPoolSize = Number(argv[++i]);
         else if (arg === '--from-zip') args.fromZip = argv[++i];
+        else if (arg === '--convert-chat-messages') args.convertChatMessages = true;
         else if (arg === '--mode') args.mode = argv[++i];
         else throw new Error(`Unknown argument: ${arg}`);
     }
@@ -63,6 +70,7 @@ function printHelp() {
 
 Usage:
   node scripts/storage-migrate.js --from <mode> --to <mode> [options]
+  node scripts/storage-migrate.js --from <mysql|postgres> --convert-chat-messages [options]
 
 Modes:
   fs                     Per-user JSON/JSONL files on disk
@@ -74,7 +82,10 @@ Options:
   --from <mode>          Source engine (required)
   --to <mode>            Destination engine (required)
   --handle <handle>      Migrate only a specific user handle (default: all users)
-  --dry-run              Enumerate + verify source data without writing destination or taking a backup
+  --dry-run              Inspect target and verify source data without writing destination or taking a backup
+  --backup-target        Back up existing target database data for affected accounts before migrating
+  --allow-existing-target  Proceed with an occupied target database without taking a target backup
+  --convert-chat-messages  Back up and convert legacy chats in place (use --from mysql or postgres)
   --mysql-url <url>      MySQL connection string (required if --from=mysql or --to=mysql,
                          unless storage.mysql.url is already set in config.yaml)
   --mysql-pool-size <n>  MySQL pool size (default: storage.mysql.poolSize or 10)
@@ -99,7 +110,8 @@ Examples:
 
 Behavior:
   Backup of each user's source state is written to <dataRoot>/_storage-migrations/<timestamp>-<handle>/
-  before any destination writes. Backups are never deleted automatically.
+  before any destination writes. Source snapshots are removed after successful migration.
+  Target backups are kept under <dataRoot>/_storage-migrations/targets/.
 
   This script does NOT swap the active storage.mode in config.yaml. After a successful migration,
   edit your config.yaml and restart the server to use the new backend.
@@ -112,6 +124,16 @@ function validateArgs(args) {
     // Validation order matters: --help short-circuits everything else (already
     // handled by the caller); after that we surface the most operator-useful
     // hint per call rather than dumping every problem at once.
+
+    if (args.targetAction && (args.convertChatMessages || args.fromZip || !['sqlite', 'mysql', 'postgres'].includes(args.to))) {
+        return { ok: false, message: 'Target backup options apply to migrations into SQLite, MySQL or PostgreSQL.' };
+    }
+    if (args.convertChatMessages) {
+        if (!['mysql', 'postgres'].includes(args.from) || args.to || args.fromZip || args.mode) {
+            return { ok: false, message: '--convert-chat-messages requires --from mysql or postgres and runs in place.' };
+        }
+        return { ok: true };
+    }
 
     // --from-zip is a separate mode: ingest a ZIP into the live engine
     // (declared in config.yaml). It does NOT require --from/--to but does
@@ -212,12 +234,12 @@ async function buildEnginesAndRepos({ fromMode, toMode, getUserDirectories, dbCo
     }
 
     const sourceEngine = buildEngine(fromMode);
-    const destEngine = buildEngine(toMode);
+    const destEngine = toMode ? buildEngine(toMode) : null;
     return {
         sourceEngine,
         destEngine,
         sourceRepos: buildRepos(sourceEngine),
-        destRepos: buildRepos(destEngine),
+        destRepos: destEngine ? buildRepos(destEngine) : null,
     };
 }
 
@@ -314,7 +336,7 @@ async function main() {
     const { MigrationRunner } = await import('../src/storage/migration/runner.js');
     const { acquireMigrationLock, releaseMigrationLock, makeHolderId, startHeartbeat, stopHeartbeat } = await import('../src/storage/migration/lock.js');
     const backupRoot = path.join(dataRoot, '_storage-migrations');
-    const runner = new MigrationRunner({
+    const runner = args.convertChatMessages ? null : new MigrationRunner({
         sourceRepos,
         sourceEngine,
         destRepos,
@@ -341,11 +363,12 @@ async function main() {
         console.error(`or if you believe the lock is stale, inspect/remove ${path.join(dataRoot, '_migration.lock')}.`);
         // Best-effort close so we don't leak DB pool sockets on the exit.
         if (sourceEngine.close) { try { await sourceEngine.close(); } catch { /* best-effort */ } }
-        if (destEngine.close) { try { await destEngine.close(); } catch { /* best-effort */ } }
+        if (destEngine?.close) { try { await destEngine.close(); } catch { /* best-effort */ } }
         process.exit(2);
     }
 
-    console.log(`Migration: ${args.from} -> ${args.to}${args.dryRun ? ' (dry run)' : ''}`);
+    const operation = args.convertChatMessages ? `Convert ${args.from} chats in place` : `Migration: ${args.from} -> ${args.to}`;
+    console.log(operation + (args.dryRun ? ' (dry run)' : ''));
     console.log(`Users: ${handles.join(', ')}`);
     console.log(`Backup root: ${backupRoot}`);
     console.log('');
@@ -384,12 +407,49 @@ async function main() {
     let okCount = 0;
     let failCount = 0;
     try {
-        const result = await runMigration({
-            runner,
-            handles,
-        });
-        okCount = result.okCount;
-        failCount = result.failCount;
+        if (args.convertChatMessages) {
+            const { snapshotUser } = await import('../src/storage/migration/backup.js');
+            for (const handle of handles) {
+                try {
+                    if (!args.dryRun) {
+                        const backupPath = await snapshotUser({ handle, userRoot: getUserDirectories(handle).root, backupRoot, engine: sourceEngine });
+                        console.log(`Backed up ${handle} to ${backupPath}`);
+                    }
+                    const chats = await sourceRepos.chat.convertLegacySqlChats(handle, { dryRun: args.dryRun });
+                    console.log(`${handle}: ${chats} legacy chats ${args.dryRun ? 'verified' : 'converted'}.`);
+                    okCount++;
+                } catch (error) {
+                    console.error(`${handle}: ${error.message}`);
+                    failCount++;
+                }
+            }
+        } else {
+            const { isMigrationDatabaseTarget, MigrationTargetError, previewMigrationTarget, protectMigrationTarget } = await import('../src/storage/migration/target-protection.js');
+            try {
+                if (isMigrationDatabaseTarget(args.to)) {
+                    const { computeFingerprint } = await import('../src/storage/migration/state.js');
+                    const fingerprint = computeFingerprint({ targetMode: args.to, mysqlConfig: dbConfigs.mysql, postgresConfig: dbConfigs.postgres });
+                    const options = { engine: destEngine, handles, dataRoot, backupRoot, fingerprint };
+                    const preview = await previewMigrationTarget(options);
+                    console.log(`Target database: ${preview.affected.length} affected accounts with data; ${preview.otherAccountCount} other accounts with data.`);
+                    for (const { handle, categories } of preview.affected) {
+                        console.log(`  ${handle}: ${categories.map(({ table, count }) => `${table}=${count}`).join(', ')}`);
+                    }
+                    if (!args.dryRun) {
+                        const confirmation = args.targetAction ? { action: args.targetAction, token: preview.token } : null;
+                        const backup = await protectMigrationTarget(options, preview, confirmation);
+                        if (backup) console.log(`Target backup saved at ${backup.directory}`);
+                    }
+                }
+                ({ okCount, failCount } = await runMigration({ runner, handles }));
+            } catch (error) {
+                if (!(error instanceof MigrationTargetError)) throw error;
+                console.error(error.message);
+                if (error.code === 'target_confirmation_required') console.error('Run again with --backup-target or --allow-existing-target.');
+                if (error.targetBackupPath) console.error(`Target backup saved at ${error.targetBackupPath}`);
+                failCount = handles.length;
+            }
+        }
     } finally {
         // Release the lock before the NEXT STEPS message so a follow-up
         // `storage-migrate` invocation (e.g. operator re-runs to mop up a
@@ -405,19 +465,19 @@ async function main() {
     if (sourceEngine.close) {
         try { await sourceEngine.close(); } catch { /* best-effort */ }
     }
-    if (destEngine.close) {
+    if (destEngine?.close) {
         try { await destEngine.close(); } catch { /* best-effort */ }
     }
 
-    console.log(`Summary: ${okCount} migrated, ${failCount} failed.`);
-    if (!args.dryRun && okCount > 0) {
+    console.log(`Summary: ${okCount} ${args.convertChatMessages ? 'processed' : 'migrated'}, ${failCount} failed.`);
+    if (!args.convertChatMessages && !args.dryRun && okCount > 0) {
         console.log('');
         console.log('NEXT STEPS:');
         console.log('  1. Verify your data in the destination engine.');
         console.log(`  2. Edit config.yaml: set storage.mode to "${args.to}".`);
         console.log('  3. Restart the server.');
         console.log('');
-        console.log(`Backup snapshots remain at ${backupRoot} and are NOT deleted automatically.`);
+        console.log(`Target backups, if requested, are kept under ${path.join(backupRoot, 'targets')}.`);
     }
 
     process.exit(failCount > 0 ? 1 : 0);

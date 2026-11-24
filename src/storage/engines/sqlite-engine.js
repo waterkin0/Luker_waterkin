@@ -6,8 +6,30 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import { SqliteTransaction } from './sqlite-engine-transaction.js';
+import { createSqlStorageInspection } from './sql-storage-inspector.js';
+import { DUMP_TABLES, collectTargetRows } from './sql-migration-target.js';
 import { CURRENT_SCHEMA_VERSION, initSchema } from './sqlite-schema.js';
 import { acquireReader } from '../../sync/in-progress-gate.js';
+
+const SQLITE_FILENAME = 'luker-storage.sqlite';
+
+async function openExistingDatabase(file) {
+    try { await fsPromises.stat(file); } catch (error) {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+    }
+    return new Database(file, { readonly: true, fileMustExist: true });
+}
+
+async function fileRevision(file) {
+    try {
+        const { size, mtimeNs } = await fsPromises.stat(file, { bigint: true });
+        return `${size}:${mtimeNs}`;
+    } catch (error) {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+    }
+}
 
 export class SqliteEngine {
     constructor({ directoriesByHandle }) {
@@ -56,6 +78,57 @@ export class SqliteEngine {
 
     getSchemaVersion() {
         return CURRENT_SCHEMA_VERSION;
+    }
+
+    async inspectMigrationTarget({ handles, dataRoot }) {
+        const files = new Map(handles.map(handle => [handle, path.join(this._directoriesByHandle(handle).root, SQLITE_FILENAME)]));
+        for (const entry of await fsPromises.readdir(dataRoot, { withFileTypes: true })) {
+            if (entry.isDirectory() && /^[a-z0-9-]+$/i.test(entry.name) && !files.has(entry.name)) {
+                files.set(entry.name, path.join(dataRoot, entry.name, SQLITE_FILENAME));
+            }
+        }
+        const users = [];
+        for (const [handle, file] of files) {
+            const db = await openExistingDatabase(file);
+            if (!db) continue;
+            try {
+                db.exec('BEGIN');
+                const schemaVersion = db.pragma('user_version', { simple: true });
+                const existing = new Set(db.prepare('SELECT name FROM sqlite_schema WHERE type=?').all('table').map(row => row.name));
+                const tables = DUMP_TABLES.filter(table => existing.has(table.name));
+                if (tables.length > 0 && (schemaVersion < 1 || schemaVersion > CURRENT_SCHEMA_VERSION)) {
+                    throw new Error(`Unsupported existing SQLite schema version ${schemaVersion}`);
+                }
+                const query = (sql, args) => db.prepare(sql).all(...args);
+                const [account] = await collectTargetRows(query, tables, () => handle);
+                if (account) users.push({ ...account, schemaVersion, revision: [await fileRevision(file), await fileRevision(`${file}-wal`)] });
+            } finally {
+                db.close();
+            }
+        }
+        return { identity: path.resolve(dataRoot), users };
+    }
+
+    withStorageInspection(handle, inspect) {
+        return this._enqueue(handle, async () => {
+            const existing = this._dbs.get(handle);
+            const dbPath = path.join(this._directoriesByHandle(handle).root, 'luker-storage.sqlite');
+            if (!existing) {
+                try { await fsPromises.stat(dbPath); } catch (error) {
+                    if (error.code === 'ENOENT') return null;
+                    throw error;
+                }
+            }
+            const db = existing ?? new Database(dbPath, { readonly: true, fileMustExist: true });
+            try {
+                const version = db.pragma('user_version', { simple: true });
+                if (version !== 1 && version !== CURRENT_SCHEMA_VERSION) throw new Error(`Unsupported SQLite schema version ${version}`);
+                const query = (sql, args) => db.prepare(sql).all(...args);
+                return await inspect(createSqlStorageInspection(query, 'sqlite', { legacySchema: version === 1 }));
+            } finally {
+                if (!existing) db.close();
+            }
+        });
     }
 
     countLegacyChats(handle) {
@@ -183,10 +256,20 @@ export class SqliteEngine {
      * @param {string} handle
      * @returns {Promise<import('node:stream').Readable>}
      */
-    async dumpUser(handle) {
-        const db = this._dbFor(handle);
+    async dumpUser(handle, { existingOnly = false } = {}) {
+        const db = existingOnly
+            ? await openExistingDatabase(path.join(this._directoriesByHandle(handle).root, SQLITE_FILENAME))
+            : this._dbFor(handle);
+        if (!db) throw new Error('The target SQLite database disappeared before backup');
         const tmpPath = path.join(os.tmpdir(), `luker-dump-${randomBytes(8).toString('hex')}.sqlite`);
-        await db.backup(tmpPath);
+        try {
+            await db.backup(tmpPath);
+        } catch (error) {
+            await fsPromises.rm(tmpPath, { force: true }).catch(() => {});
+            throw error;
+        } finally {
+            if (existingOnly) db.close();
+        }
         const stream = fs.createReadStream(tmpPath);
         const cleanup = () => {
             fsPromises.rm(tmpPath, { force: true }).catch(() => { /* best-effort */ });

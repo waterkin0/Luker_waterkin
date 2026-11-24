@@ -80,6 +80,15 @@ describe('scripts/storage-migrate.js', () => {
         expect(r.stderr).toContain('must differ');
     });
 
+    test('target backup flags are mutually exclusive and limited to database targets', async () => {
+        const conflict = await runScript(['--from', 'fs', '--to', 'sqlite', '--backup-target', '--allow-existing-target']);
+        expect(conflict.code).toBe(2);
+        expect(conflict.stderr).toContain('Choose either --backup-target or --allow-existing-target.');
+        const files = await runScript(['--from', 'sqlite', '--to', 'fs', '--backup-target']);
+        expect(files.code).toBe(2);
+        expect(files.stderr).toContain('Target backup options apply to migrations into SQLite, MySQL or PostgreSQL.');
+    });
+
     test('invalid mode value exits non-zero', async () => {
         const r = await runScript(['--from', 'invalid', '--to', 'sqlite']);
         expect(r.code).not.toBe(0);

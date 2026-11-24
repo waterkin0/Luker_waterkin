@@ -159,7 +159,7 @@ storage:
 
 ## Schema (SqliteEngine, MysqlEngine, PgEngine)
 
-Each resource kind has its own table. MySQL and PostgreSQL store each chat as one JSON document in `chats.doc`. SQLite schema v2 keeps this format for existing chats and stores new chats as a header in `chats.doc` and one JSON document per message in `chat_messages`. SQLite orders the messages by position within the chat. The Repo still exposes the complete `{ header, body }` document, while appends and edits to individual messages can write individual rows.
+Each resource kind has its own table. In schema v2, SQLite, MySQL, and PostgreSQL store new chats as a header in `chats.doc` and one JSON document per message in `chat_messages`, ordered by position. Existing whole-chat documents stay readable and writable until converted. The Repo still exposes the complete `{ header, body }` document. Appends and edits to individual messages can update individual rows. Migrations between SQL engines copy and verify ordered messages in batches. MySQL imports also check the encoded message size against `max_allowed_packet` and report the chat and position when a single message cannot fit.
 
 `chats` has a `STORED GENERATED COLUMN` (`integrity`) extracted from the doc's `chat_metadata.integrity` so OCC checks can run inside SQL without parsing JSON in JavaScript. This requires SQLite ≥ 3.31. better-sqlite3's bundled SQLite is well past that, so the requirement only bites if you point better-sqlite3 at a system SQLite via custom build.
 
@@ -173,6 +173,17 @@ npm run storage:convert-sqlite-chats -- --source /path/to/luker-storage.sqlite -
 ```
 
 The converter reads a SQLite snapshot including committed WAL data and leaves the original database in place. Allow disk space for the snapshot, its temporary journal, and the converted messages. For a production switch, stop Luker and other writers before taking the final snapshot. Keep the original database and any WAL or SHM files together in your backup, then place the converted file at the original database path and restart Luker on a version that supports schema v2.
+
+### Convert existing MySQL and PostgreSQL chats
+
+Use the migration CLI to inspect and convert a user's existing whole-chat documents. Use `--from postgres` for PostgreSQL, and omit `--handle` to process all Luker users.
+
+```sh
+node scripts/storage-migrate.js --from mysql --convert-chat-messages --handle alice --dry-run
+node scripts/storage-migrate.js --from mysql --convert-chat-messages --handle alice
+```
+
+The conversion backs up the user before writing, then verifies and commits each chat in its own transaction. Rerunning the command skips chats already converted. The backup remains under `<dataRoot>/_storage-migrations/`.
 
 ## What's the same across engines
 
@@ -188,7 +199,7 @@ The converter reads a SQLite snapshot including committed WAL data and leaves th
 - **`preset_states` permissive orphan sidecars** — there is NO FK on `preset_states` in the SQLite schema. This matches FS behavior, where orphan preset sidecars are tolerated (presets are renamed / deleted via separate code paths that don't always run sidecar cleanup atomically). Adding the FK would diverge from FS.
 - **`chat_size` in groups** — `GroupRepo.listWithChatStats` reports an approximate byte size for each member chat.
   - FS uses `fs.statSync(<chat>.jsonl).size` — exact JSONL file size on disk.
-  - SQLite uses the document length plus the stored message bytes for chats in the row format.
+  - SQL engines use the document length plus the stored message bytes for chats in the row format.
   - Numbers differ (the JSON encoding adds field-name overhead vs. JSONL's flatter shape, and FS counts trailing newlines). Both are intended as "rough size indicator" for the UI, not authoritative metrics.
 - **`updatedAt` resolution** —
   - FS reads `fs.statSync(...).mtimeMs` (real OS flush timestamp; reflects when the file system wrote the bytes).
@@ -238,9 +249,12 @@ The runner writes to the destination through `withReadOnlyBypass` so the source 
 | Method + Path | Body | Returns |
 |---|---|---|
 | `POST /api/users/storage/status` | — | `{ currentMode, readOnly, lastMigration, migrationInProgress }` |
-| `POST /api/users/storage/migrate` | `{ targetMode: 'fs' \| 'sqlite' \| 'mysql' \| 'postgres', mysql?: { url, poolSize? }, postgres?: { url, poolSize? } }` | per-user result map, plus `configPersisted` (bool) and `configPersistError?` (string). The global engine is swapped to `targetMode` and `storage.mode` / inline creds are written back to `config.yaml`. |
+| `POST /api/users/storage/migrate/preflight` | `{ targetMode, mysql?, postgres? }` | Database inventory for the migration scope and a confirmation token. |
+| `POST /api/users/storage/migrate` | `{ targetMode, mysql?, postgres?, targetConfirmation?: { token, action } }` | Per-user results, target backup path if saved, and config persistence status. |
 
 `/migrate` is synchronous and blocks the request until the runner finishes. If any user fails, the source engine is retained and per-user errors are returned in the response body. For `targetMode: 'mysql'` / `'postgres'` the body may carry inline credentials; otherwise the endpoint reads `storage.mysql` / `storage.postgres` from `config.yaml`. Inline creds win for both engine construction and the config writeback; credentials sourced from config.yaml are not rewritten because they're already there.
+
+For an occupied SQL target, submit the token returned by preflight with `action: 'backup'` or `action: 'proceed'`. Execution rechecks the target identity, account scope, and inventory under the migration lock. The server returns a new preview if those changed. A failed inspection or target backup stops the migration before any data is copied. An account whose data is outside the migration scope is listed separately.
 
 ### Express middleware
 
@@ -265,10 +279,12 @@ node scripts/storage-migrate.js --help
 
 Modes: `fs`, `sqlite`, `mysql`, `postgres`. For `mysql` / `postgres` either pass `--mysql-url` / `--postgres-url` on the command line or set `storage.mysql.url` / `storage.postgres.url` in `config.yaml` — the CLI flag wins when both are present. `--mysql-pool-size` / `--postgres-pool-size` override the pool size (defaults to the config value, or 10).
 
+Use `--dry-run` to see existing target data and verify what the source can read. To migrate into an occupied SQL target, choose `--backup-target` or `--allow-existing-target` explicitly.
+
 | Exit code | Meaning |
 |---|---|
 | 0 | All targeted users migrated successfully. |
-| 1 | At least one user failed; source engine is retained. |
+| 1 | Target protection stopped the run or at least one user failed. |
 | 2 | Argument error (bad flags, missing `--from`/`--to`, unknown mode). |
 
 Reads `./config.yaml` from the CWD (so the script assumes you ran it from the repo root). The CLI **does not** rewrite `storage.mode` in `config.yaml` — the operator must edit the file and restart the server to switch the running engine on a process that wasn't the one that ran the migration.
@@ -286,9 +302,8 @@ Reads `./config.yaml` from the CWD (so the script assumes you ran it from the re
 
 ### Backup convention
 
-- Location: `<dataRoot>/_storage-migrations/<timestamp>-<handle>/`
-- Format: verbatim recursive copy of the source user directory. For FS users this captures the JSONL/JSON tree; for SQLite users it captures the `.sqlite` file along with its `-wal` and `-shm` sidecars.
-- **Never auto-deleted.** Operators clean up manually with `rm -rf`. The cost of disk usage is intentional — the backup is the only safety net if a migration produces wrong data on the destination and the operator doesn't notice until after re-saving.
+- Source rollback snapshots are stored in `<dataRoot>/_storage-migrations/<timestamp>-<handle>/`. Successful migrations remove them. Failed migrations retain them.
+- Target backups contain one ZIP per affected account and a `target-backup.json` index under `<dataRoot>/_storage-migrations/targets/`. They are kept after the migration. The archive contains the target account's database data. The ZIP is checked against the dump's SHA-256 before the migration starts.
 
 ### Migration semantics
 
@@ -310,12 +325,7 @@ If a migration fails mid-flight:
   - Re-run the migration — it will overwrite the partial destination state, or
   - Manually delete the destination state (`rm <root>/luker-storage.sqlite*` for SQLite, or `rm -rf` the equivalent FS files for the affected handle) and re-run.
 
-The backup at `<dataRoot>/_storage-migrations/<timestamp>-<handle>/` is the safety net. To restore a single user from backup:
-
-```
-rm -rf <dataRoot>/<handle>/
-mv <dataRoot>/_storage-migrations/<timestamp>-<handle>/<handle>/ <dataRoot>/<handle>/
-```
+For a retained target backup, select the same account on a server using the same database backend. Upload that account's ZIP in the restore UI and choose Merge to preserve files in the account directory. The engine dump replaces the selected account's database records. The archive index identifies which ZIP belongs to each account.
 
 ### Switching modes without migration
 
@@ -327,7 +337,7 @@ In db modes (sqlite / mysql / postgres), the resources below live in the engine.
 
 | Resource | Engine tables (mysql / pg / sqlite) | On disk (every mode) |
 |---|---|---|
-| Chat content (header + messages) | `chats` | — |
+| Chat content (header + messages) | `chats`, `chat_messages` | — |
 | Per-chat sidecar state (plugin namespaces) | `chat_states` | — |
 | User settings (UI prefs, persona, etc.) | `settings` | — |
 | Presets (Kobold/OpenAI/NovelAI/textgen, instruct, context, sysprompt, reasoning) | `presets` | — |

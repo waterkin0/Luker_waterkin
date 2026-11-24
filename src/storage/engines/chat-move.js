@@ -41,7 +41,7 @@ export function registerSqlChatMove(tx, { readParent, readStates, insertParent, 
         }
         await assertSourceUnchanged(snapshot);
         if (!await insertParent(key, snapshot.row)) return { updated: false };
-        if (snapshot.row.message_storage === 1) copyMessages(snapshot.key, key);
+        if (snapshot.row.message_storage === 1) await copyMessages(snapshot.key, key);
         for (const state of snapshot.states) {
             if (!await insertState(key, state)) throw new ConflictError('rename_target_exists', { ...key, namespace: state.namespace });
         }

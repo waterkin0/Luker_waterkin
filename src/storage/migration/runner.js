@@ -428,6 +428,14 @@ export class MigrationRunner {
             const perCharList = allListed.filter((item) => !item.key.isGroup);
             for (const item of perCharList) {
                 const key = item.key;
+                const copied = await this._dst.chat.copyChatRowsFrom?.(this._src.chat, srcHandle, dstHandle, key, { dryRun: this._dryRun });
+                if (copied !== undefined) {
+                    if (copied) {
+                        stats.chats++;
+                        stats.chat_states += copied.states;
+                    }
+                    continue;
+                }
                 const chat = await this._src.chat.get(srcHandle, key.charDir, key.name);
                 if (chat == null) continue;
                 if (!this._dryRun) {
@@ -477,6 +485,15 @@ export class MigrationRunner {
                 const groupDoc = await this._src.group.get(srcHandle, groupItem.key.id);
                 if (groupDoc == null || !Array.isArray(groupDoc.chats)) continue;
                 for (const chatId of groupDoc.chats) {
+                    const key = { charDir: null, name: chatId, isGroup: true, groupId: chatId };
+                    const copied = await this._dst.chat.copyChatRowsFrom?.(this._src.chat, srcHandle, dstHandle, key, { dryRun: this._dryRun });
+                    if (copied !== undefined) {
+                        if (copied) {
+                            stats.chats++;
+                            stats.chat_states += copied.states;
+                        }
+                        continue;
+                    }
                     const chat = await this._src.chat.get(
                         srcHandle, null, chatId,
                         { isGroup: true, groupId: chatId },
