@@ -1,23 +1,11 @@
-# Luker
+# Luker_waterkin
 
-Next-Generation Roleplay Chat Platform.
+本仓库是 Luker 的派生仓库。项目介绍、安装说明和发行版请参阅 [Luker 原项目](https://github.com/funnycups/Luker)。
 
-## Resources
+## `codex/dataStorgeChange`
 
-- Landing: [`.github/readme.md`](.github/readme.md) (rendered on GitHub)
-- Docs: <https://luker.cups.moe>
-- GitHub: <https://github.com/funnycups/Luker>
-- Based on SillyTavern: <https://github.com/SillyTavern/SillyTavern>
+**该分支正在测试中。**
 
-## Plugin development
-
-Third-party plugin authors: start with the [extension API reference](docs/development/extension-api/index.md).
-
-- [Frontend plugins](docs/development/frontend-plugin.md)
-- [Server plugins](docs/development/server-plugin.md)
-- [Character card developers](docs/development/card-developers.md)
-- [Contributing](docs/development/contributing.md)
-
-## License
-
-AGPL-3.0
+- SQLite、MySQL 和 PostgreSQL 支持按消息逐行存储聊天，并兼容旧格式的聊天与备份。
+- 跨 SQL 后端迁移按批复制和校验消息，保留消息顺序、时间戳和插件状态。
+- 账户和管理员的储存页面按统一口径展示角色聊天、群聊和插件状态。SQLite 数据库及日志文件的实际磁盘占用单独显示。
