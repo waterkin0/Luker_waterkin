@@ -249,9 +249,12 @@ The runner writes to the destination through `withReadOnlyBypass` so the source 
 | Method + Path | Body | Returns |
 |---|---|---|
 | `POST /api/users/storage/status` | — | `{ currentMode, readOnly, lastMigration, migrationInProgress }` |
-| `POST /api/users/storage/migrate` | `{ targetMode: 'fs' \| 'sqlite' \| 'mysql' \| 'postgres', mysql?: { url, poolSize? }, postgres?: { url, poolSize? } }` | per-user result map, plus `configPersisted` (bool) and `configPersistError?` (string). The global engine is swapped to `targetMode` and `storage.mode` / inline creds are written back to `config.yaml`. |
+| `POST /api/users/storage/migrate/preflight` | `{ targetMode, mysql?, postgres? }` | Database inventory for the migration scope and a confirmation token. |
+| `POST /api/users/storage/migrate` | `{ targetMode, mysql?, postgres?, targetConfirmation?: { token, action } }` | Per-user results, target backup path if saved, and config persistence status. |
 
 `/migrate` is synchronous and blocks the request until the runner finishes. If any user fails, the source engine is retained and per-user errors are returned in the response body. For `targetMode: 'mysql'` / `'postgres'` the body may carry inline credentials; otherwise the endpoint reads `storage.mysql` / `storage.postgres` from `config.yaml`. Inline creds win for both engine construction and the config writeback; credentials sourced from config.yaml are not rewritten because they're already there.
+
+For an occupied SQL target, submit the token returned by preflight with `action: 'backup'` or `action: 'proceed'`. Execution rechecks the target identity, account scope, and inventory under the migration lock. The server returns a new preview if those changed. A failed inspection or target backup stops the migration before any data is copied. An account whose data is outside the migration scope is listed separately.
 
 ### Express middleware
 
@@ -276,10 +279,12 @@ node scripts/storage-migrate.js --help
 
 Modes: `fs`, `sqlite`, `mysql`, `postgres`. For `mysql` / `postgres` either pass `--mysql-url` / `--postgres-url` on the command line or set `storage.mysql.url` / `storage.postgres.url` in `config.yaml` — the CLI flag wins when both are present. `--mysql-pool-size` / `--postgres-pool-size` override the pool size (defaults to the config value, or 10).
 
+Use `--dry-run` to see existing target data and verify what the source can read. To migrate into an occupied SQL target, choose `--backup-target` or `--allow-existing-target` explicitly.
+
 | Exit code | Meaning |
 |---|---|
 | 0 | All targeted users migrated successfully. |
-| 1 | At least one user failed; source engine is retained. |
+| 1 | Target protection stopped the run or at least one user failed. |
 | 2 | Argument error (bad flags, missing `--from`/`--to`, unknown mode). |
 
 Reads `./config.yaml` from the CWD (so the script assumes you ran it from the repo root). The CLI **does not** rewrite `storage.mode` in `config.yaml` — the operator must edit the file and restart the server to switch the running engine on a process that wasn't the one that ran the migration.
@@ -297,9 +302,8 @@ Reads `./config.yaml` from the CWD (so the script assumes you ran it from the re
 
 ### Backup convention
 
-- Location: `<dataRoot>/_storage-migrations/<timestamp>-<handle>/`
-- Format: verbatim recursive copy of the source user directory. For FS users this captures the JSONL/JSON tree; for SQLite users it captures the `.sqlite` file along with its `-wal` and `-shm` sidecars.
-- **Never auto-deleted.** Operators clean up manually with `rm -rf`. The cost of disk usage is intentional — the backup is the only safety net if a migration produces wrong data on the destination and the operator doesn't notice until after re-saving.
+- Source rollback snapshots are stored in `<dataRoot>/_storage-migrations/<timestamp>-<handle>/`. Successful migrations remove them. Failed migrations retain them.
+- Target backups contain one ZIP per affected account and a `target-backup.json` index under `<dataRoot>/_storage-migrations/targets/`. They are kept after the migration. The archive contains the target account's database data. The ZIP is checked against the dump's SHA-256 before the migration starts.
 
 ### Migration semantics
 
@@ -321,12 +325,7 @@ If a migration fails mid-flight:
   - Re-run the migration — it will overwrite the partial destination state, or
   - Manually delete the destination state (`rm <root>/luker-storage.sqlite*` for SQLite, or `rm -rf` the equivalent FS files for the affected handle) and re-run.
 
-The backup at `<dataRoot>/_storage-migrations/<timestamp>-<handle>/` is the safety net. To restore a single user from backup:
-
-```
-rm -rf <dataRoot>/<handle>/
-mv <dataRoot>/_storage-migrations/<timestamp>-<handle>/<handle>/ <dataRoot>/<handle>/
-```
+For a retained target backup, select the same account on a server using the same database backend. Upload that account's ZIP in the restore UI and choose Merge to preserve files in the account directory. The engine dump replaces the selected account's database records. The archive index identifies which ZIP belongs to each account.
 
 ### Switching modes without migration
 

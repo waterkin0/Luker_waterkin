@@ -32,6 +32,7 @@ function parseArgs(argv) {
         to: null,
         handle: null,
         dryRun: false,
+        targetAction: null,
         help: false,
         mysqlUrl: null,
         mysqlPoolSize: null,
@@ -48,7 +49,11 @@ function parseArgs(argv) {
         else if (arg === '--to') args.to = argv[++i];
         else if (arg === '--handle') args.handle = argv[++i];
         else if (arg === '--dry-run') args.dryRun = true;
-        else if (arg === '--mysql-url') args.mysqlUrl = argv[++i];
+        else if (arg === '--backup-target' || arg === '--allow-existing-target') {
+            const action = arg === '--backup-target' ? 'backup' : 'proceed';
+            if (args.targetAction && args.targetAction !== action) throw new Error('Choose either --backup-target or --allow-existing-target.');
+            args.targetAction = action;
+        } else if (arg === '--mysql-url') args.mysqlUrl = argv[++i];
         else if (arg === '--mysql-pool-size') args.mysqlPoolSize = Number(argv[++i]);
         else if (arg === '--postgres-url') args.postgresUrl = argv[++i];
         else if (arg === '--postgres-pool-size') args.postgresPoolSize = Number(argv[++i]);
@@ -77,7 +82,9 @@ Options:
   --from <mode>          Source engine (required)
   --to <mode>            Destination engine (required)
   --handle <handle>      Migrate only a specific user handle (default: all users)
-  --dry-run              Enumerate + verify source data without writing destination or taking a backup
+  --dry-run              Inspect target and verify source data without writing destination or taking a backup
+  --backup-target        Back up existing target database data for affected accounts before migrating
+  --allow-existing-target  Proceed with an occupied target database without taking a target backup
   --convert-chat-messages  Back up and convert legacy chats in place (use --from mysql or postgres)
   --mysql-url <url>      MySQL connection string (required if --from=mysql or --to=mysql,
                          unless storage.mysql.url is already set in config.yaml)
@@ -103,7 +110,8 @@ Examples:
 
 Behavior:
   Backup of each user's source state is written to <dataRoot>/_storage-migrations/<timestamp>-<handle>/
-  before any destination writes. Backups are never deleted automatically.
+  before any destination writes. Source snapshots are removed after successful migration.
+  Target backups are kept under <dataRoot>/_storage-migrations/targets/.
 
   This script does NOT swap the active storage.mode in config.yaml. After a successful migration,
   edit your config.yaml and restart the server to use the new backend.
@@ -117,6 +125,9 @@ function validateArgs(args) {
     // handled by the caller); after that we surface the most operator-useful
     // hint per call rather than dumping every problem at once.
 
+    if (args.targetAction && (args.convertChatMessages || args.fromZip || !['sqlite', 'mysql', 'postgres'].includes(args.to))) {
+        return { ok: false, message: 'Target backup options apply to migrations into SQLite, MySQL or PostgreSQL.' };
+    }
     if (args.convertChatMessages) {
         if (!['mysql', 'postgres'].includes(args.from) || args.to || args.fromZip || args.mode) {
             return { ok: false, message: '--convert-chat-messages requires --from mysql or postgres and runs in place.' };
@@ -413,7 +424,31 @@ async function main() {
                 }
             }
         } else {
-            ({ okCount, failCount } = await runMigration({ runner, handles }));
+            const { isMigrationDatabaseTarget, MigrationTargetError, previewMigrationTarget, protectMigrationTarget } = await import('../src/storage/migration/target-protection.js');
+            try {
+                if (isMigrationDatabaseTarget(args.to)) {
+                    const { computeFingerprint } = await import('../src/storage/migration/state.js');
+                    const fingerprint = computeFingerprint({ targetMode: args.to, mysqlConfig: dbConfigs.mysql, postgresConfig: dbConfigs.postgres });
+                    const options = { engine: destEngine, handles, dataRoot, backupRoot, fingerprint };
+                    const preview = await previewMigrationTarget(options);
+                    console.log(`Target database: ${preview.affected.length} affected accounts with data; ${preview.otherAccountCount} other accounts with data.`);
+                    for (const { handle, categories } of preview.affected) {
+                        console.log(`  ${handle}: ${categories.map(({ table, count }) => `${table}=${count}`).join(', ')}`);
+                    }
+                    if (!args.dryRun) {
+                        const confirmation = args.targetAction ? { action: args.targetAction, token: preview.token } : null;
+                        const backup = await protectMigrationTarget(options, preview, confirmation);
+                        if (backup) console.log(`Target backup saved at ${backup.directory}`);
+                    }
+                }
+                ({ okCount, failCount } = await runMigration({ runner, handles }));
+            } catch (error) {
+                if (!(error instanceof MigrationTargetError)) throw error;
+                console.error(error.message);
+                if (error.code === 'target_confirmation_required') console.error('Run again with --backup-target or --allow-existing-target.');
+                if (error.targetBackupPath) console.error(`Target backup saved at ${error.targetBackupPath}`);
+                failCount = handles.length;
+            }
         }
     } finally {
         // Release the lock before the NEXT STEPS message so a follow-up
@@ -442,7 +477,7 @@ async function main() {
         console.log(`  2. Edit config.yaml: set storage.mode to "${args.to}".`);
         console.log('  3. Restart the server.');
         console.log('');
-        console.log(`Backup snapshots remain at ${backupRoot} and are NOT deleted automatically.`);
+        console.log(`Target backups, if requested, are kept under ${path.join(backupRoot, 'targets')}.`);
     }
 
     process.exit(failCount > 0 ? 1 : 0);

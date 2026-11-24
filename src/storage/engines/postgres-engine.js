@@ -5,35 +5,12 @@ import { CURRENT_SCHEMA_VERSION, initSchema } from './postgres-schema.js';
 import { dumpSqlChatMessages, postgresChatQuery } from './sql-chat-messages.js';
 import { USER_DELETE_TABLES, replayUserDump } from './sql-user-restore.js';
 import { createSqlStorageInspection } from './sql-storage-inspector.js';
+import { DUMP_TABLES, collectTargetRows, dumpExistingSqlUser, readExistingSqlTables } from './sql-migration-target.js';
 import { withRetry } from '../retry.js';
 import { logEngineError } from '../engine-logger.js';
 
 const DEFAULT_ACQUIRE_TIMEOUT_MS = 30_000;
 const DEFAULT_RETRIES = { transient: 3 };
-
-// User-data tables, listed in INSERT order (parent before child) so a
-// `restoreUser` stream that consumes this dump in order satisfies the FK
-// constraints declared in migrations/postgres/0001-initial.sql:
-//   - chat_states references chats (handle, char_dir, name, is_group, group_id)
-//     via `chat_states_fk_chats` ON DELETE CASCADE → chats must precede.
-//   - preset_states has NO FK on presets (the schema's missing FK matches
-//     the PERMISSIVE put-without-parent policy), but we still order them
-//     parents-first for symmetry and so a future FK retrofit is safe.
-// `chats` excludes `integrity` because it is a GENERATED STORED column
-// (doc #>> '{header,chat_metadata,integrity}') — Postgres rejects explicit
-// writes to it with `cannot insert into column "integrity"`.
-const DUMP_TABLES = Object.freeze([
-    { name: 'settings', cols: ['handle', 'doc', 'updated_at'] },
-    { name: 'stats', cols: ['handle', 'doc', 'updated_at'] },
-    { name: 'groups_table', cols: ['handle', 'id', 'doc', 'updated_at', 'created_at'] },
-    { name: 'named_docs', cols: ['handle', 'bucket', 'name', 'doc', 'updated_at'] },
-    { name: 'worlds', cols: ['handle', 'name', 'doc', 'updated_at'] },
-    { name: 'presets', cols: ['handle', 'dir_key', 'name', 'doc', 'updated_at'] },
-    { name: 'preset_states', cols: ['handle', 'dir_key', 'name', 'namespace', 'doc'] },
-    { name: 'chats', cols: ['handle', 'char_dir', 'name', 'is_group', 'group_id', 'doc', 'updated_at', 'created_at', 'message_storage', 'message_bytes'] },
-    { name: 'chat_messages', cols: ['handle', 'char_dir', 'name', 'is_group', 'group_id', 'position', 'doc', 'gen_hash'] },
-    { name: 'chat_states', cols: ['handle', 'char_dir', 'name', 'is_group', 'group_id', 'namespace', 'doc'] },
-]);
 
 // pg parses JSONB into JS objects by default; mysql2 parses JSON the same way.
 // Normalize to JSON.stringify so `restoreUser` re-inserts a value the driver
@@ -191,6 +168,24 @@ export class PgEngine {
         await this._pool.end();
     }
 
+    // Inspect the database before schema bootstrap can change it.
+    async inspectMigrationTarget() {
+        const client = await this._pool.connect();
+        try {
+            await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+            const query = postgresChatQuery(client);
+            const [identity] = await query('SELECT current_database() AS db, current_schema() AS namespace, inet_server_addr() AS server, inet_server_port() AS port', []);
+            if (!identity.namespace) throw new Error('No PostgreSQL schema selected');
+            const tables = await readExistingSqlTables(query, 'postgres');
+            const users = await collectTargetRows(query, tables);
+            const schemaVersion = tables.some(table => table.name === 'chat_messages') ? 2 : 1;
+            return { identity, users, schemaVersion };
+        } finally {
+            await client.query('ROLLBACK').catch(() => {});
+            client.release();
+        }
+    }
+
     /**
      * postgres dumps to a text stream of newline-separated
      * JSON-encoded `{sql, params}` records — one INSERT per row. The dump
@@ -211,10 +206,12 @@ export class PgEngine {
      * start and released in the generator's `finally`, so an aborted
      * consumer still frees the slot.
      * @param {string} handle
+     * @param {object} [options] Dump options
+     * @param {boolean} [options.existingOnly] Read the existing schema without initializing or upgrading it
      * @returns {Promise<import('node:stream').Readable>}
      */
-    async dumpUser(handle) {
-        await this._ensureSchema();
+    async dumpUser(handle, { existingOnly = false } = {}) {
+        if (!existingOnly) await this._ensureSchema();
         const self = this;
 
         async function* generate() {
@@ -222,6 +219,11 @@ export class PgEngine {
             try {
                 await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
                 const query = postgresChatQuery(client);
+                if (existingOnly) {
+                    const tables = await readExistingSqlTables(query, 'postgres');
+                    yield* dumpExistingSqlUser(query, tables, handle, 'postgres');
+                    return;
+                }
                 for (const t of DUMP_TABLES) {
                     const colsCsv = t.cols.join(', ');
                     const placeholders = t.cols.map((_, i) => `$${i + 1}`).join(', ');

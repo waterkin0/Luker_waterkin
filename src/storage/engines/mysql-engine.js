@@ -5,35 +5,12 @@ import { CURRENT_SCHEMA_VERSION, initSchema } from './mysql-schema.js';
 import { dumpSqlChatMessages } from './sql-chat-messages.js';
 import { USER_DELETE_TABLES, replayUserDump } from './sql-user-restore.js';
 import { createSqlStorageInspection } from './sql-storage-inspector.js';
+import { DUMP_TABLES, collectTargetRows, dumpExistingSqlUser, readExistingSqlTables } from './sql-migration-target.js';
 import { withRetry } from '../retry.js';
 import { logEngineError } from '../engine-logger.js';
 
 const DEFAULT_ACQUIRE_TIMEOUT_MS = 30_000;
 const DEFAULT_RETRIES = { transient: 3 };
-
-// User-data tables, listed in INSERT order (parent before child) so a
-// `restoreUser` stream that consumes this dump in order satisfies the FK
-// constraints declared in migrations/mysql/0001-initial.sql:
-//   - chat_states references chats (handle, char_dir, name, is_group, group_id)
-//     via `chat_states_fk_chats` ON DELETE CASCADE → chats must precede.
-//   - preset_states has NO FK on presets (the schema's missing FK matches
-//     the PERMISSIVE put-without-parent policy), but we still order them
-//     parents-first for symmetry and so a future FK retrofit is safe.
-// `chats` excludes `integrity` because it is a GENERATED STORED column
-// (JSON_EXTRACT of doc.header.chat_metadata.integrity) — the engine derives
-// it on INSERT/UPDATE and rejects explicit writes.
-const DUMP_TABLES = Object.freeze([
-    { name: 'settings', cols: ['handle', 'doc', 'updated_at'] },
-    { name: 'stats', cols: ['handle', 'doc', 'updated_at'] },
-    { name: 'groups_table', cols: ['handle', 'id', 'doc', 'updated_at', 'created_at'] },
-    { name: 'named_docs', cols: ['handle', 'bucket', 'name', 'doc', 'updated_at'] },
-    { name: 'worlds', cols: ['handle', 'name', 'doc', 'updated_at'] },
-    { name: 'presets', cols: ['handle', 'dir_key', 'name', 'doc', 'updated_at'] },
-    { name: 'preset_states', cols: ['handle', 'dir_key', 'name', 'namespace', 'doc'] },
-    { name: 'chats', cols: ['handle', 'char_dir', 'name', 'is_group', 'group_id', 'doc', 'updated_at', 'created_at', 'message_storage', 'message_bytes'] },
-    { name: 'chat_messages', cols: ['handle', 'char_dir', 'name', 'is_group', 'group_id', 'position', 'doc', 'gen_hash'] },
-    { name: 'chat_states', cols: ['handle', 'char_dir', 'name', 'is_group', 'group_id', 'namespace', 'doc'] },
-]);
 
 // mysql2 parses JSON columns into JS objects by default; Postgres returns
 // JSONB as JS objects too. Normalize to JSON.stringify so `restoreUser` re-
@@ -238,6 +215,25 @@ export class MysqlEngine {
         await this._pool.end();
     }
 
+    // Inspect the database before schema bootstrap can change it.
+    async inspectMigrationTarget() {
+        const conn = await acquireWithTimeout(this._pool, this._acquireTimeoutMs);
+        try {
+            await conn.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+            await conn.query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY');
+            const query = async (sql, params) => (await conn.execute(sql, params))[0];
+            const [identity] = await query('SELECT DATABASE() AS namespace, @@server_uuid AS server', []);
+            if (!identity.namespace) throw new Error('No MySQL database selected');
+            const tables = await readExistingSqlTables(query, 'mysql');
+            const users = await collectTargetRows(query, tables);
+            const schemaVersion = tables.some(table => table.name === 'chat_messages') ? 2 : 1;
+            return { identity, users, schemaVersion };
+        } finally {
+            await conn.rollback().catch(() => {});
+            conn.release();
+        }
+    }
+
     /**
      * mysql dumps to a text stream of newline-separated JSON-
      * encoded `{sql, params}` records — one INSERT per row. The dump is
@@ -258,10 +254,12 @@ export class MysqlEngine {
      * start and released in the generator's `finally`, so an aborted
      * consumer still frees the slot.
      * @param {string} handle
+     * @param {object} [options] Dump options
+     * @param {boolean} [options.existingOnly] Read the existing schema without initializing or upgrading it
      * @returns {Promise<import('node:stream').Readable>}
      */
-    async dumpUser(handle) {
-        await this._ensureSchema();
+    async dumpUser(handle, { existingOnly = false } = {}) {
+        if (!existingOnly) await this._ensureSchema();
         const self = this;
 
         async function* generate() {
@@ -270,6 +268,11 @@ export class MysqlEngine {
                 await conn.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
                 await conn.query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY');
                 const query = async (sql, params) => (await conn.execute(sql, params))[0];
+                if (existingOnly) {
+                    const tables = await readExistingSqlTables(query, 'mysql');
+                    yield* dumpExistingSqlUser(query, tables, handle, 'mysql');
+                    return;
+                }
                 for (const t of DUMP_TABLES) {
                     const colsCsv = t.cols.join(', ');
                     const placeholders = t.cols.map(() => '?').join(', ');
