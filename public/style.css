@@ -532,8 +532,8 @@ input[type='checkbox']:focus-visible {
     margin-left: 0.5em;
 }
 
-.mes_text i,
-.mes_text em {
+:is(.mes_text, .TH-streaming) i,
+:is(.mes_text, .TH-streaming) em {
     color: var(--SmartThemeEmColor);
 }
 
@@ -542,8 +542,8 @@ input[type='checkbox']:focus-visible {
     color: hsl(from var(--reasoning-em-color) h calc(s * var(--reasoning-saturation)) l);
 }
 
-.mes_text q i,
-.mes_text q em {
+:is(.mes_text, .TH-streaming) q i,
+:is(.mes_text, .TH-streaming) q em {
     color: inherit;
 }
 
@@ -552,7 +552,7 @@ input[type='checkbox']:focus-visible {
     color: hsl(from var(--SmartThemeQuoteColor) h calc(s * var(--reasoning-saturation)) l);
 }
 
-.mes_text u {
+:is(.mes_text, .TH-streaming) u {
     color: var(--SmartThemeUnderlineColor);
 }
 
@@ -560,7 +560,7 @@ input[type='checkbox']:focus-visible {
     color: hsl(from var(--SmartThemeUnderlineColor) h calc(s * var(--reasoning-saturation)) l);
 }
 
-.mes_text q {
+:is(.mes_text, .TH-streaming) q {
     color: var(--SmartThemeQuoteColor);
 }
 
@@ -568,10 +568,10 @@ input[type='checkbox']:focus-visible {
     color: hsl(from var(--SmartThemeQuoteColor) h calc(s * var(--reasoning-saturation)) l);
 }
 
-.mes_text font[color] em,
-.mes_text font[color] i,
-.mes_text font[color] u,
-.mes_text font[color] q,
+:is(.mes_text, .TH-streaming) font[color] em,
+:is(.mes_text, .TH-streaming) font[color] i,
+:is(.mes_text, .TH-streaming) font[color] u,
+:is(.mes_text, .TH-streaming) font[color] q,
 .mes_reasoning font[color] em,
 .mes_reasoning font[color] i,
 .mes_reasoning font[color] u,
