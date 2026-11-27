@@ -3,14 +3,23 @@ import pg from 'pg';
 import { PgTransaction } from './postgres-engine-transaction.js';
 import { CURRENT_SCHEMA_VERSION, initSchema } from './postgres-schema.js';
 import { dumpSqlChatMessages, postgresChatQuery } from './sql-chat-messages.js';
-import { USER_DELETE_TABLES, replayUserDump } from './sql-user-restore.js';
 import { createSqlStorageInspection } from './sql-storage-inspector.js';
-import { DUMP_TABLES, collectTargetRows, dumpExistingSqlUser, readExistingSqlTables } from './sql-migration-target.js';
+import { DUMP_TABLES, DUMP_RESTORE_TABLES, collectTargetRows, dumpExistingSqlUser, readExistingSqlSchema } from './sql-migration-target.js';
 import { withRetry } from '../retry.js';
+import { completeTransaction, TransactionOutcomeUnknownError } from '../transaction-outcome.js';
 import { logEngineError } from '../engine-logger.js';
+import { dumpInsertSql, replaySqlDump } from './sql-dump-replay.js';
+import { deleteUserRows } from './user-tables.js';
 
 const DEFAULT_ACQUIRE_TIMEOUT_MS = 30_000;
 const DEFAULT_RETRIES = { transient: 3 };
+
+const DUMP_DIALECT = Object.freeze({
+    tables: DUMP_RESTORE_TABLES,
+    placeholder: (i) => `$${i + 1}`,
+    // SQLSTATE class 22: data exception; class 23: integrity constraint violation.
+    isInvalidRow: (err) => typeof err?.code === 'string' && (err.code.startsWith('22') || err.code.startsWith('23')),
+});
 
 // pg parses JSONB into JS objects by default; mysql2 parses JSON the same way.
 // Normalize to JSON.stringify so `restoreUser` re-inserts a value the driver
@@ -69,6 +78,7 @@ export class PgEngine {
             keepAlive: true,
             keepAliveInitialDelayMillis: 10_000,
         });
+        this._pool.on('error', error => logEngineError(this.kind, 'idle-connection', null, error));
         // Lazy schema bootstrap: first ping / withTransaction triggers
         // initSchema once and caches the promise so concurrent first calls
         // share the work. Mirrors MysqlEngine / SqliteEngine bootstrap.
@@ -93,10 +103,17 @@ export class PgEngine {
         try {
             await withRetry(async () => {
                 const client = await this._pool.connect();
+                let connectionError;
+                const onConnectionError = error => {
+                    connectionError ??= error;
+                    logEngineError(this.kind, 'ping-connection', handle ?? null, error);
+                };
+                client.on('error', onConnectionError);
                 try {
                     await client.query('SELECT 1');
                 } finally {
-                    client.release();
+                    client.release(connectionError);
+                    client.removeListener('error', onConnectionError);
                 }
             }, { retries: this._retries.transient });
         } catch (err) {
@@ -105,25 +122,36 @@ export class PgEngine {
         }
     }
 
+    async _runClientTransaction(client, handle, errorOp, fn) {
+        let began = false;
+        let failure;
+        let connectionError;
+        const onConnectionError = error => {
+            connectionError ??= error;
+            failure = error;
+            logEngineError(this.kind, errorOp, handle, error);
+        };
+        client.on('error', onConnectionError);
+        try {
+            await client.query('BEGIN');
+            began = true;
+            return await completeTransaction(() => fn(client), () => client.query('COMMIT'), () => client.query('ROLLBACK'));
+        } catch (error) {
+            failure = error;
+            throw error;
+        } finally {
+            const destroyError = connectionError ?? (failure && (!began || failure instanceof TransactionOutcomeUnknownError) ? failure : undefined);
+            client.release(destroyError);
+            client.removeListener('error', onConnectionError);
+        }
+    }
+
     async withTransaction(handle, fn) {
         await this._ensureSchema();
         try {
             return await withRetry(async () => {
                 const client = await this._pool.connect();
-                try {
-                    await client.query('BEGIN');
-                    const tx = new PgTransaction({ client, handle });
-                    try {
-                        const result = await fn(tx);
-                        await client.query('COMMIT');
-                        return result;
-                    } catch (err) {
-                        try { await client.query('ROLLBACK'); } catch { /* engine may already have rolled back */ }
-                        throw err;
-                    }
-                } finally {
-                    client.release();
-                }
+                return this._runClientTransaction(client, handle, 'tx-connection', () => fn(new PgTransaction({ client, handle })));
             }, { retries: this._retries.transient });
         } catch (err) {
             logEngineError(this.kind, 'tx', handle, err);
@@ -143,20 +171,7 @@ export class PgEngine {
         try {
             await withRetry(async () => {
                 const client = await this._pool.connect();
-                try {
-                    await client.query('BEGIN');
-                    try {
-                        for (const table of USER_DELETE_TABLES) {
-                            await client.query(`DELETE FROM ${table} WHERE handle = $1`, [handle]);
-                        }
-                        await client.query('COMMIT');
-                    } catch (err) {
-                        try { await client.query('ROLLBACK'); } catch { /* best-effort */ }
-                        throw err;
-                    }
-                } finally {
-                    client.release();
-                }
+                await this._runClientTransaction(client, handle, 'delete-user-connection', () => deleteUserRows(client, handle, '$1'));
             }, { retries: this._retries.transient });
         } catch (err) {
             logEngineError(this.kind, 'delete-user', handle, err);
@@ -176,9 +191,8 @@ export class PgEngine {
             const query = postgresChatQuery(client);
             const [identity] = await query('SELECT current_database() AS db, current_schema() AS namespace, inet_server_addr() AS server, inet_server_port() AS port', []);
             if (!identity.namespace) throw new Error('No PostgreSQL schema selected');
-            const tables = await readExistingSqlTables(query, 'postgres');
+            const { tables, schemaVersion } = await readExistingSqlSchema(query, 'postgres');
             const users = await collectTargetRows(query, tables);
-            const schemaVersion = tables.some(table => table.name === 'chat_messages') ? 2 : 1;
             return { identity, users, schemaVersion };
         } finally {
             await client.query('ROLLBACK').catch(() => {});
@@ -216,50 +230,67 @@ export class PgEngine {
 
         async function* generate() {
             const client = await self._pool.connect();
+            let connectionError;
+            const onConnectionError = error => {
+                connectionError ??= error;
+                logEngineError(self.kind, 'dump-user-connection', handle, error);
+            };
+            client.on('error', onConnectionError);
             try {
                 await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
                 const query = postgresChatQuery(client);
                 if (existingOnly) {
-                    const tables = await readExistingSqlTables(query, 'postgres');
+                    const { tables } = await readExistingSqlSchema(query, 'postgres');
                     yield* dumpExistingSqlUser(query, tables, handle, 'postgres');
                     return;
                 }
                 for (const t of DUMP_TABLES) {
                     const colsCsv = t.cols.join(', ');
-                    const placeholders = t.cols.map((_, i) => `$${i + 1}`).join(', ');
-                    const sqlText = `INSERT INTO ${t.name} (${colsCsv}) VALUES (${placeholders})`;
-                    const rows = t.name === 'chat_messages' ? dumpSqlChatMessages(query, handle)
-                        : await query(`SELECT ${colsCsv} FROM ${t.name} WHERE handle=?`, [handle]);
+                    const sqlText = dumpInsertSql(t, DUMP_DIALECT.placeholder);
+                    const rows = t.name === 'chat_messages'
+                        ? dumpSqlChatMessages(query, handle)
+                        : await query('SELECT ' + colsCsv + ' FROM ' + t.name + ' WHERE handle=?', [handle]);
                     for await (const row of rows) {
                         const params = t.cols.map((c) => normalizeDumpValue(row[c]));
                         yield JSON.stringify({ sql: sqlText, params }) + '\n';
                     }
                 }
             } finally {
-                await client.query('ROLLBACK').catch(() => {});
-                client.release();
+                try { await client.query('ROLLBACK'); } catch (error) {
+                    connectionError ??= error;
+                    logEngineError(self.kind, 'dump-user-rollback', handle, error);
+                }
+                client.release(connectionError);
+                client.removeListener('error', onConnectionError);
             }
         }
 
         return Readable.from(generate());
     }
 
-    // Replay is single-use. Keep the delete and inserts in one transaction so
-    // a failed restore can be retried from a fresh stream without losing data.
+    /**
+     * postgres restore replaces the handle's rows with the incoming
+     * `{sql, params}` lines. The wipe and every insert run inside ONE
+     * transaction on one client, so a malformed line, a failed insert or a
+     * stream error rolls back to the user's previous data.
+     *
+     * Only the connection acquire is retried: the dump stream is consumed
+     * once, so retrying the body would replay an already-drained stream and
+     * commit an empty restore.
+     * @param {string} handle
+     * @param {import('node:stream').Readable} stream
+     */
     async restoreUser(handle, stream) {
         await this._ensureSchema();
-        const client = await this._pool.connect();
         try {
-            await client.query('BEGIN');
-            for (const table of USER_DELETE_TABLES) await client.query(`DELETE FROM ${table} WHERE handle = $1`, [handle]);
-            await replayUserDump(stream, (sql, params) => client.query(sql, params));
-            await client.query('COMMIT');
+            const client = await withRetry(() => this._pool.connect(), { retries: this._retries.transient });
+            await this._runClientTransaction(client, handle, 'restore-user-connection', async () => {
+                await deleteUserRows(client, handle, '$1');
+                await replaySqlDump(stream, DUMP_DIALECT, handle, (sql, params) => client.query(sql, params));
+            });
         } catch (err) {
-            await client.query('ROLLBACK').catch(() => {});
             logEngineError(this.kind, 'restore-user', handle, err);
             throw err;
-        } finally {
-            client.release();
         }
     }
 }

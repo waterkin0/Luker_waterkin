@@ -78,7 +78,7 @@ describe.each(CONTRACT_HARNESSES.filter(({ name }) => name !== 'FsEngine'))('tar
         const changed = await previewMigrationTarget(options);
         expect(changed.token).not.toBe(preview.token);
         const rowBackup = await protectMigrationTarget(options, changed, { token: changed.token, action: 'backup' });
-        expect(rowBackup.accounts[0].schemaVersion).toBe(2);
+        expect(rowBackup.accounts[0].schemaVersion).toBe(3);
         const dump = await openEngineDumpStream(path.join(backup.directory, backup.accounts[0].file));
         await engine.restoreUser(handle, dump);
         await expect(prefs.get(handle)).resolves.toEqual(settings);

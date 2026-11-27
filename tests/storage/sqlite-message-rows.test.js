@@ -110,7 +110,7 @@ test('converter includes WAL data, preserves chat values, and rejects invalid or
         assert.equal(source.pragma('user_version', { simple: true }), 1);
         const target = new Database(output, { readonly: true, fileMustExist: true });
         try {
-            assert.equal(target.pragma('user_version', { simple: true }), 2);
+            assert.equal(target.pragma('user_version', { simple: true }), 3);
             const parents = target.prepare('SELECT integrity, updated_at, created_at, message_storage FROM chats ORDER BY name');
             assert.deepEqual(Array.from(parents.iterate(), row => ({ ...row })),
                 Array.from({ length: 3 }, () => ({ integrity: 'old', updated_at: 91, created_at: 42, message_storage: 1 })));
@@ -123,7 +123,7 @@ test('converter includes WAL data, preserves chat values, and rejects invalid or
             target.close();
         }
         const alreadyConverted = run('--source', output, '--dry-run');
-        assert.deepEqual(JSON.parse(alreadyConverted.stdout), { version: 2, pending: 0, converted: 3, invalid: 0 });
+        assert.deepEqual(JSON.parse(alreadyConverted.stdout), { version: 3, pending: 0, converted: 3, invalid: 0 });
         assert.notEqual(run('--source', env.file, '--output', output).status, 0);
         source.prepare("UPDATE chats SET doc='null' WHERE name='legacy'").run();
         const badOutput = path.join(env.root, 'invalid.sqlite');
@@ -177,7 +177,7 @@ test('SQLite chat HTTP handlers preserve JSON responses and use line based backu
     const directories = Object.fromEntries(['chats', 'groupChats', 'groups', 'characters', 'backups'].map(name => [name, path.join(env.root, name)]));
     directories.root = env.root;
     for (const dir of Object.values(directories)) fs.mkdirSync(dir, { recursive: true });
-    const { router, appendMessagesToChatFile, _resetChatBackupThrottlesForTests } = await import('../../src/endpoints/chats.js');
+    const { router, appendMessagesToChatFile, flushChatBackups } = await import('../../src/endpoints/chats.js');
     await initStorage({ mode: 'sqlite', directoriesByHandle: () => directories });
     const repo = getChatRepo();
     function call(route, payload) {
@@ -212,10 +212,12 @@ test('SQLite chat HTTP handlers preserve JSON responses and use line based backu
         assert.deepEqual(fetched.data.slice(1), [{ mes: 'updated', swipes: ['x', 'y'] }]);
         const exported = await call('/export', { avatar_url: target.avatar_url, file: target.file_name, exportfilename: 'export.jsonl', is_group: false, format: 'jsonl' });
         assert.deepEqual(exported.data.trimEnd().split('\n').map(line => JSON.parse(line)), fetched.data);
+        await flushChatBackups(directories.backups);
         const backups = fs.readdirSync(directories.backups);
         const backup = backups.find(file => file.toLowerCase().startsWith('chat_alice_'));
         assert.ok(backup, JSON.stringify(backups));
-        assert.equal(JSON.parse(fs.readFileSync(path.join(directories.backups, backup), 'utf8').split('\n')[1]).mes, 'first');
+        assert.ok(backups.some(file => file.toLowerCase().startsWith('chat_alice_')
+            && JSON.parse(fs.readFileSync(path.join(directories.backups, file), 'utf8').split('\n')[1]).mes === 'updated'));
 
         const group = { isGroup: true, groupId: 'g' };
         const generated = await appendMessagesToChatFile({
@@ -229,7 +231,7 @@ test('SQLite chat HTTP handlers preserve JSON responses and use line based backu
         assert.equal(groupPatch.code, 200);
         assert.deepEqual((await repo.get('u', '', 'g', group)).body, [{ mes: 'group edit' }]);
     } finally {
-        _resetChatBackupThrottlesForTests();
+        await flushChatBackups(directories.backups);
         getStorageEngine().close();
         env.clean();
     }

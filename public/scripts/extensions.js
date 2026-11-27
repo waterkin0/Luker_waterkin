@@ -1,6 +1,6 @@
 import { Popper } from '../lib.js';
 
-import { eventSource, event_types, saveSettings, saveSettingsDebounced, getRequestHeaders, animation_duration, EXTENSIONS_CLIENT_VERSION, buildObjectPatchOperationsAsync, buildObjectPatchOperations, cloneAsJsonWire, ensureFullSettingsLoaded } from '../script.js';
+import { eventSource, event_types, saveSettings, saveSettingsDebounced, getRequestHeaders, animation_duration, EXTENSIONS_CLIENT_VERSION, buildObjectPatchOperationsAsync, buildObjectPatchOperations, cloneAsJsonWire } from '../script.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup, callGenericPopup } from './popup.js';
 import { renderTemplate, renderTemplateAsync } from './templates.js';
 import { delay, deleteValueByPath, equalsIgnoreCaseAndAccents, escapeHtml, isSubsetOf, sanitizeSelector, setValueByPath, versionCompare } from './utils.js';
@@ -10,17 +10,23 @@ import { addLocaleData, getCurrentLocale, t } from './i18n.js';
 import { debounce_timeout } from './constants.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { SimpleMutex } from './util/SimpleMutex.js';
-import { STATE_ERROR_REASONS, makeStateError, makeStateOk } from './state-errors.js';
+import { STATE_ERROR_REASONS, makeStateError, makeStateOk } from './lib/state-errors.js';
 import { invalidateStateResources, readStateEnvelope } from './state-resource.js';
+import { BULK_RESOURCE_READ_CONCURRENCY, mapWithConcurrency } from './util/concurrent-map.js';
 import { transientSessionHeaders } from './lib/transient-session.js';
 import {
     formatHttpErrorHint,
     formatTransportErrorHint,
     formatConflictHint,
     formatValidationArgsHint,
-} from './state-errors/format.js';
+} from './lib/state-errors-format.js';
+import {
+    UNSET_VALUE,
+    createExtensionFieldWriter,
+} from './lib/extension-field-writer.js';
 
 export {
+    UNSET_VALUE,
     getContext,
     SimpleMutex as ModuleWorkerWrapper,
 };
@@ -473,7 +479,7 @@ export async function enableExtension(name, reload = true) {
     await callExtensionHook(name, 'enable');
     extension_settings.disabledExtensions = extension_settings.disabledExtensions.filter(x => x !== name);
     stateChanged = true;
-    await saveSettings();
+    if (!(await saveSettings()).ok) return;
     if (reload) {
         location.reload();
     } else {
@@ -490,7 +496,7 @@ export async function disableExtension(name, reload = true) {
     await callExtensionHook(name, 'disable');
     extension_settings.disabledExtensions.push(name);
     stateChanged = true;
-    await saveSettings();
+    if (!(await saveSettings()).ok) return;
     if (reload) {
         location.reload();
     } else {
@@ -535,28 +541,16 @@ export function getExtensionManifest(name) {
  */
 async function getManifests(names) {
     const obj = {};
-    const promises = [];
-
-    for (const name of names) {
-        const promise = new Promise((resolve, reject) => {
-            fetch(`/scripts/extensions/${name}/manifest.json`).then(async response => {
-                if (response.ok) {
-                    const json = await response.json();
-                    obj[name] = json;
-                    resolve();
-                } else {
-                    reject();
-                }
-            }).catch(err => {
-                reject();
-                console.log('Could not load manifest.json for ' + name, err);
-            });
-        });
-
-        promises.push(promise);
-    }
-
-    await Promise.allSettled(promises);
+    await mapWithConcurrency(names, BULK_RESOURCE_READ_CONCURRENCY, async (name) => {
+        try {
+            const response = await fetch(`/scripts/extensions/${name}/manifest.json`);
+            if (response.ok) {
+                obj[name] = await response.json();
+            }
+        } catch (err) {
+            console.log('Could not load manifest.json for ' + name, err);
+        }
+    }, { abortOnError: false });
     return obj;
 }
 
@@ -572,13 +566,12 @@ async function getManifests(names) {
  * higher-`loading_order` extension starts, while still parallelizing
  * extensions that share an order.
  *
- * Cross-order ordering matters in practice: e.g. ST-Prompt-Template
- * (`loading_order: 1`) registers a `USER_MESSAGE_RENDERED` listener that
- * rewrites `.mes_text` via `updateMessageBlock`, and JS-Slash-Runner
- * registers a listener that wraps `<pre>` into a `TH-render` iframe.
- * If the iframe-wrapping listener runs first and the DOM-rewriting one
- * runs second, the iframe is destroyed; the only thing keeping that
- * order stable is `loading_order`-driven serial init.
+ * Cross-order ordering matters in practice: one extension may register a
+ * `USER_MESSAGE_RENDERED` listener that rewrites `.mes_text` via
+ * `updateMessageBlock`, while another registers a listener that wraps
+ * `<pre>` into an iframe. If the iframe-wrapping listener runs first and
+ * the DOM-rewriting one runs second, the iframe is destroyed; the only
+ * thing keeping that order stable is `loading_order`-driven serial init.
  * @returns {Promise<void>}
  */
 async function activateExtensions() {
@@ -1271,9 +1264,10 @@ async function showExtensionsDetails() {
                 if (stateChanged) {
                     waitingForSave = true;
                     const toast = toastr.info(t`The page will be reloaded shortly...`, t`Extensions state changed`);
-                    await saveSettings();
+                    const outcome = await saveSettings();
                     toastr.clear(toast);
                     waitingForSave = false;
+                    if (!outcome.ok) return false;
                     requiresReload = true;
                 }
 
@@ -1442,7 +1436,7 @@ async function cleanExtension(extensionName) {
     await callExtensionHook(fullExtensionName, 'clean');
 
     // Clean might have updated settings, which could race with the page reload, so we'll force save here
-    await saveSettings();
+    if (!(await saveSettings()).ok) return;
 
     toastr.success(t`Extension ${extensionName} data cleaned`);
     delay(1000).then(() => location.reload());
@@ -1585,7 +1579,7 @@ export async function deleteExtension(extensionName, shouldClean = false) {
     }
 
     // Delete or clean might have updated settings, which could race with the page reload, so we'll force save here
-    await saveSettings();
+    if (!(await saveSettings()).ok) return false;
 
     requiresReload = true;
     toastr.success(t`Extension ${extensionName} deleted`, t`Reload the page to apply changes`);
@@ -1845,9 +1839,6 @@ export async function bootstrapExtensions(options = null) {
             await autoUpdateExtensions(false);
         }
 
-        if (!await ensureFullSettingsLoaded()) {
-            throw new Error('Full settings resources could not be loaded.');
-        }
         await activateExtensions();
         await eventSource.emit(event_types.EXTENSION_SETTINGS_LOADED);
     })();
@@ -2113,145 +2104,27 @@ export async function runGenerationInterceptors(chat, contextSize, type) {
  * Using this sentinel will delete the key from the character card.
  * @type {string}
  */
-export const UNSET_VALUE = '__@@UNSET@@__';
-
-function stripUnsetSentinels(node) {
-    if (!node || typeof node !== 'object') return node;
-    if (Array.isArray(node)) {
-        return node.map(item => stripUnsetSentinels(item));
-    }
-    const out = {};
-    for (const [k, v] of Object.entries(node)) {
-        if (v === UNSET_VALUE) continue;
-        out[k] = stripUnsetSentinels(v);
-    }
-    return out;
-}
+const extensionFieldWriter = createExtensionFieldWriter({
+    getContext,
+    getRequestHeaders,
+    cloneAsJsonWire,
+    setValueByPath,
+    deleteValueByPath,
+    syncActiveCharacterJsonData: (jsonData) => {
+        $('#character_json_data').val(jsonData);
+    },
+});
 
 /**
  * Writes `data.extensions[key]` on a character card and persists.
- *
- * Replace semantics: the full `value` argument becomes the new
- * `data.extensions[key]` on disk. Sibling subkeys present in the previous
- * on-disk value are NOT preserved — callers wanting a partial update must
- * read the previous value, spread it, and overlay changes before calling.
- *
- * Other extension keys under `data.extensions.*` (other plugins' data) are
- * never touched: the server scopes the replace to exactly the requested
- * key.
- *
- * Pass {@link UNSET_VALUE} as `value` to delete the key entirely.
- * Plain `null` writes a literal `null` (the key remains).
- *
  * @param {number|string} characterId Index in the character array
  * @param {string} key Field name
- * @param {any} value Field value, or {@link UNSET_VALUE} to delete
- * @param {{ requireSaved?: boolean }} [options] Throw on missing character or failed merge if true
- * @returns {Promise<void>} When the field is written
+ * @param {any|function(any): any} value Field value, deletion sentinel, or serialized read/modify/write callback
+ * @param {object} [options]
+ * @returns {Promise<boolean>}
  */
-export async function writeExtensionField(characterId, key, value, { requireSaved = false } = {}) {
-    const context = getContext();
-    const character = context.characters[characterId];
-    if (!character) {
-        if (requireSaved) throw new Error('Character not found');
-        console.warn('Character not found', characterId);
-        return;
-    }
-
-    const summary = Array.isArray(value)
-        ? {
-            kind: 'array',
-            length: value.length,
-            sampleIds: value.slice(0, 5).map(item => String(item?.id || '')),
-            serializedLength: JSON.stringify(value).length,
-        }
-        : {
-            kind: typeof value,
-            serializedLength: JSON.stringify(value ?? null).length,
-        };
-
-    const extensionPath = `data.extensions.${key}`;
-    const isUnset = value === UNSET_VALUE;
-    console.info('[Extensions] writeExtensionField requested', {
-        characterId,
-        contextCharacterId: context.characterId,
-        avatar: character.avatar || null,
-        key,
-        path: extensionPath,
-        hasJsonData: Boolean(character.json_data),
-        valueSummary: summary,
-        isUnset,
-    });
-    function updateLocalCharacter() {
-        const cleanValue = !isUnset && value && typeof value === 'object'
-            ? stripUnsetSentinels(value)
-            : value;
-        if (isUnset) {
-            deleteValueByPath(character, extensionPath);
-        } else {
-            setValueByPath(character, extensionPath, cleanValue);
-        }
-
-        // Process JSON data
-        if (character.json_data) {
-            const jsonData = JSON.parse(character.json_data);
-            if (isUnset) {
-                deleteValueByPath(jsonData, extensionPath);
-            } else {
-                setValueByPath(jsonData, extensionPath, cleanValue);
-            }
-            character.json_data = JSON.stringify(jsonData);
-
-            // Make sure the data doesn't get lost when saving the current character
-            const isMirroredToEditor = Boolean(character.avatar && getContext().characters?.[getContext().characterId]?.avatar === character.avatar);
-            if (isMirroredToEditor) {
-                $('#character_json_data').val(character.json_data);
-            }
-
-            console.debug('[Extensions] writeExtensionField updated in-memory character JSON', {
-                characterId,
-                avatar: character.avatar || null,
-                key,
-                mirroredToOpenEditor: isMirroredToEditor,
-                jsonLength: character.json_data.length,
-            });
-        }
-    }
-    if (!requireSaved) updateLocalCharacter();
-
-    // Save data to the server
-    const saveDataRequest = {
-        avatar: character.avatar,
-        data: {
-            extensions: {
-                [key]: value,
-            },
-        },
-        replacePaths: [`data.extensions.${key}`],
-    };
-    const mergeResponse = await fetch('/api/characters/merge-attributes', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify(saveDataRequest),
-    });
-
-    console.info('[Extensions] writeExtensionField merge response', {
-        characterId,
-        avatar: character.avatar || null,
-        key,
-        status: mergeResponse.status,
-        ok: mergeResponse.ok,
-        statusText: mergeResponse.statusText,
-    });
-
-    if (!mergeResponse.ok) {
-        if (!requireSaved) {
-            console.error('Failed to save extension field', mergeResponse.statusText);
-            return;
-        }
-        throw new Error(`Failed to save extension field (${mergeResponse.status}): ${mergeResponse.statusText}`);
-    }
-    if (requireSaved) updateLocalCharacter();
+export async function writeExtensionField(characterId, key, value, options) {
+    return extensionFieldWriter.writeExtensionField(characterId, key, value, options);
 }
 
 /**
@@ -2425,11 +2298,15 @@ export async function getCharacterStateBatch(avatar, namespaces) {
     }
 
     try {
-        const payloads = await Promise.all(cleaned.map((namespace) =>
-            readStateEnvelope('/api/characters/state/get', {
+        const payloads = await mapWithConcurrency(
+            cleaned,
+            BULK_RESOURCE_READ_CONCURRENCY,
+            (namespace, _index, signal) => readStateEnvelope('/api/characters/state/get', {
                 avatar: safeAvatar,
                 namespace,
-            })));
+            }, { signal }),
+            { abortOnError: true },
+        );
         const results = new Map();
         for (let index = 0; index < cleaned.length; index += 1) {
             const payload = payloads[index];
@@ -2762,10 +2639,14 @@ export async function getGlobalStateBatch(namespaces) {
     }
 
     try {
-        const payloads = await Promise.all(cleaned.map((namespace) =>
-            readStateEnvelope('/api/state/get', {
+        const payloads = await mapWithConcurrency(
+            cleaned,
+            BULK_RESOURCE_READ_CONCURRENCY,
+            (namespace, _index, signal) => readStateEnvelope('/api/state/get', {
                 namespace,
-            })));
+            }, { signal }),
+            { abortOnError: true },
+        );
         const results = new Map();
         for (let index = 0; index < cleaned.length; index += 1) {
             const payload = payloads[index];
@@ -2941,81 +2822,10 @@ export async function deleteGlobalState(namespace) {
  *   Defaults to `data.extensions.<key>` when unsetting, so deletion requests
  *   automatically skip characters where the field is missing/`undefined`.
  * @returns {Promise<BulkExtensionFieldResult>} Summary of the bulk operation
+ * @throws {Error} HTTP failures reject. Network failures also propagate.
  */
-export async function writeExtensionFieldBulk(avatars, key, value, { filterPath } = {}) {
-    const context = getContext();
-    const extensionPath = `data.extensions.${key}`;
-    const isUnset = value === UNSET_VALUE;
-
-    // Build the server request
-    const requestBody = {
-        avatars: Array.isArray(avatars) && avatars.length > 0 ? avatars : [],
-        data: {
-            data: {
-                extensions: {
-                    [key]: value,
-                },
-            },
-        },
-        replacePaths: [`data.extensions.${key}`],
-    };
-
-    // Default filter: when unsetting, only touch characters that have the field
-    const resolvedFilterPath = filterPath ?? (isUnset ? extensionPath : undefined);
-    if (resolvedFilterPath) {
-        requestBody.filter = { path: resolvedFilterPath };
-    }
-
-    const mergeResponse = await fetch('/api/characters/merge-attributes', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify(requestBody),
-    });
-
-    if (!mergeResponse.ok) {
-        console.error('Bulk extension field update failed', mergeResponse.statusText);
-        return { updated: [], skipped: [], failed: [] };
-    }
-
-    /** @type {BulkExtensionFieldResult} */
-    const result = await mergeResponse.json();
-
-    // Sync in-memory character objects for successfully updated characters
-    const updatedSet = new Set(result.updated);
-    for (const character of context.characters) {
-        if (!character || !updatedSet.has(character.avatar)) continue;
-
-        const cleanValue = !isUnset && value && typeof value === 'object'
-            ? stripUnsetSentinels(value)
-            : value;
-
-        if (isUnset) {
-            deleteValueByPath(character, extensionPath);
-        } else {
-            setValueByPath(character, extensionPath, cleanValue);
-        }
-
-        // Keep json_data in sync
-        if (character.json_data) {
-            const jsonData = JSON.parse(character.json_data);
-            if (isUnset) {
-                deleteValueByPath(jsonData, extensionPath);
-            } else {
-                setValueByPath(jsonData, extensionPath, cleanValue);
-            }
-            character.json_data = JSON.stringify(jsonData);
-        }
-    }
-
-    // If the currently active character was updated, sync the hidden input
-    if (context.characterId !== undefined) {
-        const activeChar = context.characters[context.characterId];
-        if (activeChar && updatedSet.has(activeChar.avatar) && activeChar.json_data) {
-            $('#character_json_data').val(activeChar.json_data);
-        }
-    }
-
-    return result;
+export async function writeExtensionFieldBulk(avatars, key, value, options) {
+    return extensionFieldWriter.writeExtensionFieldBulk(avatars, key, value, options);
 }
 
 /**

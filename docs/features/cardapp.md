@@ -21,6 +21,7 @@ Studio provides a code editor, live preview and AI assistance. For custom logic,
 
 ## Related pages
 
-- [Card Editor Assistant](/features/card-editor/) — the editor entry point for cards with a CardApp
-- [CardApp Studio](/features/card-editor/studio) — the workbench for building and debugging a CardApp
-- [State System](/features/state-system) — how CardApp data is saved with the chat
+- [Character Card Editor Assistant](/features/card-editor/) — Entry point of CardApp Studio
+- [CardApp Studio](/features/card-editor/studio) — Full environment for developing and debugging CardApps
+- [Card Developer Guide](/development/card-developers) — Complete CardApp API reference and development docs
+- [State System](/features/state-system) — Character state and chat state

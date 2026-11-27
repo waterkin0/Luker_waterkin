@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 
 import { ENGINE_META_ENTRY, ENGINE_DUMP_ENTRY } from '../engine-backup-entries.js';
 
@@ -66,13 +67,7 @@ export async function snapshotUser({ handle, userRoot, backupRoot, engine = null
                 handle,
             };
             fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
-            await new Promise((resolve, reject) => {
-                const write = fs.createWriteStream(dumpPath);
-                dumpStream.on('error', reject);
-                write.on('error', reject);
-                write.on('finish', resolve);
-                dumpStream.pipe(write);
-            });
+            await pipeline(dumpStream, fs.createWriteStream(dumpPath));
         }
     }
 
@@ -120,6 +115,20 @@ export async function restoreFromSnapshot({ handle, userRoot, backupPath, engine
     if (!fs.existsSync(backupPath)) {
         throw new Error(`restoreFromSnapshot: backupPath does not exist: ${backupPath}`);
     }
+    let dumpPath = null;
+    if (engine && engine.kind !== 'fs') {
+        const dump = path.join(backupPath, ENGINE_DUMP_ENTRY);
+        const metaPath = path.join(backupPath, ENGINE_META_ENTRY);
+        if (fs.existsSync(dump) && fs.existsSync(metaPath)) {
+            const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+            if (meta.engineKind !== engine.kind) {
+                throw new Error(`restoreFromSnapshot: engineKind mismatch (snapshot=${meta.engineKind}, current=${engine.kind})`);
+            }
+            dumpPath = dump;
+        }
+    }
+    // SQLite pins the old database and its sidecars until its handle is closed.
+    if (engine?.kind === 'sqlite') await engine.closeHandle?.(handle);
     if (fs.existsSync(userRoot)) {
         fs.rmSync(userRoot, { recursive: true, force: true });
     }
@@ -142,19 +151,12 @@ export async function restoreFromSnapshot({ handle, userRoot, backupPath, engine
     // snapshots taken before engine-dump capture existed (or for an fs
     // engine) have neither, and there's nothing to replay. The meta file's
     // engineKind is the source of truth for what engine wrote the dump.
-    if (engine && engine.kind !== 'fs') {
-        const dumpPath = path.join(backupPath, ENGINE_DUMP_ENTRY);
-        const metaPath = path.join(backupPath, ENGINE_META_ENTRY);
-        if (fs.existsSync(dumpPath) && fs.existsSync(metaPath)) {
-            const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
-            if (meta.engineKind !== engine.kind) {
-                throw new Error(
-                    'restoreFromSnapshot: engineKind mismatch '
-                    + `(snapshot=${meta.engineKind}, current=${engine.kind})`,
-                );
-            }
-            const readStream = fs.createReadStream(dumpPath);
+    if (dumpPath) {
+        const readStream = fs.createReadStream(dumpPath);
+        try {
             await engine.restoreUser(handle, readStream);
+        } finally {
+            readStream.destroy();
         }
     }
 }

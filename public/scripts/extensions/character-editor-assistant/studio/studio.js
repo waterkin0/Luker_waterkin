@@ -7,7 +7,6 @@
 const __ctx = Luker.getContext();
 const getRequestHeaders = __ctx.getRequestHeaders;
 const saveSettingsDebounced = __ctx.saveSettingsDebounced;
-const translate = __ctx.translate;
 const DOMPurify = __ctx.lib.DOMPurify;
 const DiffMatchPatch = __ctx.lib.DiffMatchPatch;
 const showdown = __ctx.lib.showdown;
@@ -17,6 +16,23 @@ const getExtensionApi = __ctx.getExtensionApi;
 const getCharacterState = __ctx.getCharacterState;
 const updateCharacterState = __ctx.updateCharacterState;
 import { sendAIMessage, TOOL_NAMES } from './ai-chat.js';
+import { fetchFileList, fetchFileContent, saveFileContent } from './file-api.js';
+import { parseCardAppFilePath } from './file-path.js';
+import { escapeHtml } from '../../../lib/html-escape.js';
+import { i18n as t, i18nFormat as tFormat } from '../i18n.js';
+import {
+    createImageAttachmentTray,
+    renderMessageAttachments,
+} from '../../../lens-shared/image-attachments.js';
+import {
+    buildAttachmentSummaryLabel,
+    collectAttachmentPathsFromRecords,
+} from '../../../lib/multimodal-messages.js';
+import {
+    deleteChatAttachments,
+    isAiAttachmentPath,
+    uploadChatAttachments,
+} from '../../../lib/chat-attachments-store.js';
 
 // Markdown converter for AI messages
 const mdConverter = new showdown.Converter({
@@ -34,14 +50,6 @@ const MODULE_NAME = 'card-app/studio';
 async function reloadCardApp() {
     const api = getExtensionApi('card-app');
     if (api?.reloadCardApp) await api.reloadCardApp();
-}
-
-function t(text) {
-    return translate(String(text || ''));
-}
-
-function tFormat(text, ...values) {
-    return t(text).replace(/\$\{(\d+)\}/g, (_, idx) => String(values[Number(idx)] ?? ''));
 }
 
 /**
@@ -102,6 +110,7 @@ function setAutoApplyEnabled(enabled) {
 
 let isStudioOpen = false;
 let currentCharId = null;
+let currentCharacter = null;
 let currentAvatar = null;
 let currentFile = null;
 let fileList = [];
@@ -116,16 +125,25 @@ let conversationMessages = [];
 let isSending = false;
 let activeAbortController = null;
 let currentSessionId = null;
+let attachmentTray = null;
 
 // Mobile tab state — purely UI; CSS @media handles whether the tab bar is shown.
 let mobileActiveTab = 'left';
 
 const SESSION_NAMESPACE = 'cardapp_studio_sessions';
-const MAX_PERSISTED_MESSAGES = 100;
-const MAX_SESSIONS = 20;
 const SESSION_VERSION = 1;
 
 // ==================== Session Persistence (Character Sidecar) ====================
+
+function resolveStudioCharacter(context, charId) {
+    const chars = Array.isArray(context?.characters) ? context.characters : [];
+    const normalizedCharId = String(charId || '').trim();
+    if (normalizedCharId && typeof context?.getCharaFilename === 'function') {
+        const matched = chars.find(card => card?.avatar && context.getCharaFilename(null, { manualAvatarKey: card.avatar }) === normalizedCharId);
+        return matched || null;
+    }
+    return chars[context?.characterId] || null;
+}
 
 /**
  * Get the current character's avatar string for sidecar storage.
@@ -134,105 +152,94 @@ const SESSION_VERSION = 1;
 function getCurrentAvatar() {
     if (currentAvatar) return currentAvatar;
     const context = getContext();
-    const character = context.characters?.[context.characterId];
+    const character = currentCharacter || resolveStudioCharacter(context, currentCharId);
     return String(character?.avatar || '').trim();
 }
 
 /**
- * Load all sessions from sidecar, migrate old format if needed.
+ * Load all sessions from character state.
  * @returns {Promise<Array>} Array of session objects
  */
 async function loadAllSessions() {
     const avatar = getCurrentAvatar();
     if (!avatar) return [];
-    try {
-        // Envelope: `{ok, state}` on hit/empty-miss; `{ok: false, reason,
-        // hint}` on transport/HTTP/validation failure. Read failures fall
-        // back to `[]` so the studio still opens — autosave will recreate
-        // the sidecar on the next AI turn.
-        const result = await getCharacterState(avatar, SESSION_NAMESPACE);
-        if (!result?.ok) {
-            if (result?.reason) {
-                console.warn(`[${MODULE_NAME}] loadAllSessions read failed: ${result.reason} ${result.hint || ''}`);
-            }
-            return [];
-        }
-        const data = result.state;
-        if (!data) return [];
-
-        // Migrate old single-session format to new multi-session format
-        if (Array.isArray(data.messages)) {
-            // Old format: { messages, updatedAt }
-            const migrated = {
-                version: SESSION_VERSION,
-                sessions: [
-                    {
-                        id: generateSessionId(),
-                        messages: data.messages.slice(-MAX_PERSISTED_MESSAGES),
-                        updatedAt: data.updatedAt || Date.now(),
-                        summary: 'Migrated session',
-                    },
-                ],
-            };
-            const migrateResult = await updateCharacterState(avatar, SESSION_NAMESPACE, () => migrated);
-            if (!migrateResult?.ok) {
-                // Migration write failure is non-fatal — return the in-memory
-                // migrated payload so the user sees their old session this
-                // run, and let the next save retry persistence.
-                console.warn(`[${MODULE_NAME}] loadAllSessions migrate-write failed: ${migrateResult?.reason} ${migrateResult?.hint || ''}`);
-            }
-            return migrated.sessions;
-        }
-
-        // New format: { version, sessions }
-        if (data.version === SESSION_VERSION && Array.isArray(data.sessions)) {
-            return data.sessions;
-        }
-
-        return [];
-    } catch (err) {
-        console.warn(`[${MODULE_NAME}] Failed to load sessions from sidecar:`, err);
-        return [];
+    const result = await getCharacterState(avatar, SESSION_NAMESPACE);
+    if (!result?.ok) {
+        const detail = [result?.reason, result?.hint].filter(Boolean).join(' ').trim();
+        throw new Error(detail || 'Failed to read CardApp Studio sessions');
     }
+    const data = result.state;
+    if (!data) return [];
+
+    if (data.version === SESSION_VERSION && Array.isArray(data.sessions)) {
+        return data.sessions;
+    }
+
+    throw new Error('CardApp Studio session storage has an unrecognized format');
 }
 
 /**
- * Save all sessions to sidecar.
+ * Save all sessions to character state.
  *
- * `saveAllSessions` is the studio's hot persistence path — autosave invokes it
- * on every AI turn. The `silent` option keeps autosave from spamming toasts on
- * a single transient failure; user-initiated saves (new session / delete /
- * clear chat) pass `silent: false` so the user knows their click did not land.
- * In both cases the warning still goes to console so devs can chase persistence
- * issues without the UI swallowing them.
+ * Always propagates failures by throwing an Error (tagged with `reason` /
+ * `hint` when available) so callers never wipe in-memory conversation state
+ * or toast success after a failed write. Callers decide whether to surface a
+ * toast (user-initiated actions) or log quietly (per-turn autosave).
  *
  * @param {Array} sessions
- * @param {{silent?: boolean}} [options] — `silent: true` suppresses toastr but
- *   still logs to console. Defaults to `false` (toast on failure).
  */
-async function saveAllSessions(sessions, { silent = false } = {}) {
-    const avatar = getCurrentAvatar();
-    if (!avatar) return;
+function collectSessionsAttachmentPaths(sessions) {
+    if (!Array.isArray(sessions) || sessions.length === 0) return [];
+    const allMessages = [];
+    for (const s of sessions) {
+        if (Array.isArray(s?.messages)) {
+            allMessages.push(...s.messages);
+        }
+    }
+    return collectAttachmentPathsFromRecords(allMessages, { filter: isAiAttachmentPath });
+}
+
+async function cleanupRemovedAttachments(paths) {
+    if (!Array.isArray(paths) || paths.length === 0) return;
+    if (typeof globalThis.fetch !== 'function') return;
     try {
-        const data = {
-            version: SESSION_VERSION,
-            sessions: sessions.slice(-MAX_SESSIONS).map(s => ({
-                ...s,
-                messages: s.messages.slice(-MAX_PERSISTED_MESSAGES),
-            })),
-        };
-        const result = await updateCharacterState(avatar, SESSION_NAMESPACE, () => data);
-        if (!result?.ok) {
-            console.warn(`[${MODULE_NAME}] saveAllSessions failed: ${result?.reason} ${result?.hint || ''}`);
-            if (!silent && typeof toastr !== 'undefined') {
-                toastr.error(formatSaveSessionsError(result?.reason, result?.hint));
-            }
+        const cleanup = await deleteChatAttachments(getContext(), paths);
+        if (Array.isArray(cleanup?.failed) && cleanup.failed.length > 0) {
+            console.error(`[${MODULE_NAME}] Partial failure cleaning up session attachments:`, cleanup.failed);
         }
     } catch (err) {
-        console.warn(`[${MODULE_NAME}] Failed to save sessions to sidecar:`, err);
-        if (!silent && typeof toastr !== 'undefined') {
-            toastr.error(formatSaveSessionsError(undefined));
-        }
+        console.error(`[${MODULE_NAME}] Failed to clean up session attachments:`, err);
+    }
+}
+
+async function saveAllSessions(sessions, { previousSessions = null } = {}) {
+    const avatar = getCurrentAvatar();
+    if (!avatar) {
+        const err = new Error(formatSaveSessionsError('VALIDATION_TARGET'));
+        err.reason = 'VALIDATION_TARGET';
+        throw err;
+    }
+    const keptSessions = sessions.map(s => ({
+        ...s,
+        messages: Array.isArray(s.messages) ? s.messages : [],
+    }));
+    const data = {
+        version: SESSION_VERSION,
+        sessions: keptSessions,
+    };
+    const result = await updateCharacterState(avatar, SESSION_NAMESPACE, () => data);
+    if (!result?.ok) {
+        console.error(`[${MODULE_NAME}] saveAllSessions failed: ${result?.reason} ${result?.hint || ''}`);
+        const err = new Error(formatSaveSessionsError(result?.reason, result?.hint));
+        err.reason = result?.reason;
+        err.hint = result?.hint;
+        throw err;
+    }
+    if (Array.isArray(previousSessions)) {
+        const beforePaths = collectSessionsAttachmentPaths(previousSessions);
+        const afterSet = new Set(collectSessionsAttachmentPaths(keptSessions));
+        const droppedPaths = beforePaths.filter(p => !afterSet.has(p));
+        await cleanupRemovedAttachments(droppedPaths);
     }
 }
 
@@ -252,17 +259,14 @@ async function loadSession(sessionId) {
  * @param {string} sessionId
  * @param {Array} messages
  * @param {string} [summary]
- * @param {{silent?: boolean}} [options] — forwarded to saveAllSessions.
- *   Autosave on AI turn completion passes `silent: true`; user-initiated
- *   saves leave it false so failures surface as toasts.
  */
-async function saveCurrentSession(sessionId, messages, summary = null, { silent = false } = {}) {
+async function saveCurrentSession(sessionId, messages, summary = null) {
     const sessions = await loadAllSessions();
     const existingIndex = sessions.findIndex(s => s.id === sessionId);
 
     const sessionData = {
         id: sessionId,
-        messages: messages.slice(-MAX_PERSISTED_MESSAGES),
+        messages: Array.isArray(messages) ? messages : [],
         updatedAt: Date.now(),
         summary: summary || (existingIndex >= 0 ? sessions[existingIndex].summary : 'New session'),
     };
@@ -273,17 +277,22 @@ async function saveCurrentSession(sessionId, messages, summary = null, { silent 
         sessions.push(sessionData);
     }
 
-    await saveAllSessions(sessions, { silent });
+    await saveAllSessions(sessions);
 }
 
 /**
  * Delete a session by ID.
  * @param {string} sessionId
  */
-async function deleteSession(sessionId) {
+async function deleteSession(sessionId, extraDroppedPaths = []) {
     const sessions = await loadAllSessions();
     const filtered = sessions.filter(s => s.id !== sessionId);
-    await saveAllSessions(filtered);
+    await saveAllSessions(filtered, { previousSessions: sessions });
+    if (Array.isArray(extraDroppedPaths) && extraDroppedPaths.length > 0) {
+        const keptSet = new Set(collectSessionsAttachmentPaths(filtered));
+        const extra = extraDroppedPaths.filter(p => isAiAttachmentPath(p) && !keptSet.has(p));
+        await cleanupRemovedAttachments(extra);
+    }
 }
 
 /**
@@ -293,8 +302,9 @@ async function deleteSession(sessionId) {
  */
 function generateSessionSummary(messages) {
     const firstUserMsg = messages.find(m => m.role === 'user');
-    if (!firstUserMsg || !firstUserMsg.content) return 'New session';
-    const text = String(firstUserMsg.content).trim();
+    if (!firstUserMsg) return 'New session';
+    const text = buildAttachmentSummaryLabel(firstUserMsg.content, firstUserMsg.attachments, t('[Image]'));
+    if (!text) return 'New session';
     return text.length > 50 ? text.substring(0, 47) + '...' : text;
 }
 
@@ -304,56 +314,6 @@ function generateSessionSummary(messages) {
  */
 function generateSessionId() {
     return `session_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-}
-
-// ==================== File API ====================
-
-async function fetchFileList(charId) {
-    const response = await fetch(`/api/card-app/${encodeURIComponent(charId)}/files`, {
-        headers: getRequestHeaders(),
-        cache: 'no-cache',
-    });
-    if (!response.ok) throw new Error(`Failed to list files: ${response.status}`);
-    const data = await response.json();
-    return data.files || [];
-}
-
-async function fetchFileContent(charId, filePath) {
-    const response = await fetch(`/api/card-app/${encodeURIComponent(charId)}/${encodeURIComponent(filePath)}`, {
-        headers: getRequestHeaders(),
-        cache: 'no-cache',
-    });
-    if (!response.ok) throw new Error(`Failed to read file: ${response.status}`);
-    return await response.text();
-}
-
-async function saveFileContent(charId, filePath, content) {
-    const response = await fetch(`/api/card-app/${encodeURIComponent(charId)}/${encodeURIComponent(filePath)}`, {
-        method: 'PUT',
-        headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content }),
-    });
-    if (!response.ok) throw new Error(`Failed to save file: ${response.status}`);
-    return await response.json();
-}
-
-async function deleteFile(charId, filePath) {
-    const response = await fetch(`/api/card-app/${encodeURIComponent(charId)}/${encodeURIComponent(filePath)}`, {
-        method: 'DELETE',
-        headers: getRequestHeaders(),
-    });
-    if (!response.ok) throw new Error(`Failed to delete file: ${response.status}`);
-    return await response.json();
-}
-
-async function renameFile(charId, fromPath, toPath) {
-    const response = await fetch(`/api/card-app/${encodeURIComponent(charId)}/rename`, {
-        method: 'POST',
-        headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ from: fromPath, to: toPath }),
-    });
-    if (!response.ok) throw new Error(`Failed to rename file: ${response.status}`);
-    return await response.json();
 }
 
 // ==================== Skeleton Init ====================
@@ -580,12 +540,6 @@ function destroyCMEditor() {
 
 // ==================== UI ====================
 
-function escapeHtml(str) {
-    const div = document.createElement('div');
-    div.textContent = str;
-    return div.innerHTML;
-}
-
 function getFileIcon(filePath) {
     const ext = filePath.split('.').pop()?.toLowerCase();
     const icons = {
@@ -660,7 +614,7 @@ function buildRightPanelHtml() {
  </div>
  <div class="card-app-studio-history">
  <div class="card-app-studio-file-tree-header">
-        <span>📜 ${escapeHtml(t('History'))}</span>
+        <span>📜 ${escapeHtml(t('Commit history'))}</span>
  <button class="card-app-studio-btn small" data-studio-action="refresh-history" title="${escapeHtml(t('Refresh'))}">↻</button>
  </div>
  <div class="card-app-studio-history-list" data-studio-history></div>
@@ -864,56 +818,6 @@ async function handleNewFile() {
 
 // ==================== Studio Lifecycle ====================
 
-// One-shot wipe of the brief-era session bucket (`cardapp_studio_sessions_v2`).
-// The brief iteration-studio CardApp adapter wrote sessions to a new
-// namespace because it changed the on-disk shape; reverting to the
-// standalone studio means those sessions are no longer reachable, so we
-// clear them once to free the sidecar slot. CardApp files on disk are
-// untouched. Earlier sessions in `cardapp_studio_sessions` were already
-// wiped by the brief-era adapter itself and cannot be recovered.
-const SP2_WIPE_FLAG_KEY = 'cardapp_studio_sp2_wiped_v1';
-
-async function wipeSp2EraSessionsIfNeeded(avatar) {
-    try {
-        if (typeof localStorage === 'undefined') return;
-        if (localStorage.getItem(SP2_WIPE_FLAG_KEY)) return;
-        const context = getContext();
-        if (!avatar || !context?.deleteCharacterState) {
-            localStorage.setItem(SP2_WIPE_FLAG_KEY, '1');
-            return;
-        }
-        let hadSp2Data = false;
-        try {
-            // Envelope read — `result.state` holds the raw payload on hit,
-            // null on empty miss. A real read failure (`!ok` with a reason)
-            // means we can't safely decide whether to wipe; skip the flag so
-            // the next open retries. An empty miss falls through normally.
-            const readResult = await context.getCharacterState?.(avatar, 'cardapp_studio_sessions_v2');
-            if (readResult && !readResult.ok) {
-                console.warn(`[${MODULE_NAME}] SP-2 wipe read failed: ${readResult.reason} ${readResult.hint || ''}`);
-                return;
-            }
-            const sp2 = readResult?.ok ? readResult.state : null;
-            hadSp2Data = sp2 != null && Object.keys(sp2).length > 0;
-        } catch { /* state may not exist */ }
-        if (hadSp2Data) {
-            const deleteResult = await context.deleteCharacterState(avatar, 'cardapp_studio_sessions_v2');
-            if (!deleteResult?.ok) {
-                // Best-effort one-shot wipe — log and skip the flag so the next
-                // open retries. The user has no actionable recovery here.
-                console.warn(`[${MODULE_NAME}] SP-2 wipe delete failed: ${deleteResult?.reason} ${deleteResult?.hint || ''}`);
-                return;
-            }
-            if (typeof toastr !== 'undefined') {
-                toastr.info(t('CardApp Studio reverted to its standalone UI. Brief iteration-studio sessions cleared — files on disk unchanged.'));
-            }
-        }
-        localStorage.setItem(SP2_WIPE_FLAG_KEY, '1');
-    } catch (e) {
-        console.warn('[CardApp Studio] brief-era session wipe failed', e);
-    }
-}
-
 export async function openCardAppStudio(charId) {
     if (isStudioOpen) {
         toastr.warning(t('CardApp Studio is already open.'));
@@ -921,14 +825,11 @@ export async function openCardAppStudio(charId) {
     }
 
     currentCharId = charId;
-    // Cache the full avatar string for sidecar session storage
+    // Cache the character matching charId for sidecar storage and tool binding
     const context = getContext();
-    const character = context.characters?.[context.characterId];
-    currentAvatar = String(character?.avatar || '').trim();
+    currentCharacter = resolveStudioCharacter(context, charId);
+    currentAvatar = String(currentCharacter?.avatar || '').trim();
     isStudioOpen = true;
-
-    // One-shot wipe of brief-era session bucket.
-    await wipeSp2EraSessionsIfNeeded(currentAvatar);
 
     // Ensure skeleton files exist
     await ensureSkeletonFiles(charId);
@@ -983,7 +884,15 @@ export async function openCardAppStudio(charId) {
     }
 
     // Load or create session
-    const sessions = await loadAllSessions();
+    let sessions = [];
+    try {
+        sessions = await loadAllSessions();
+    } catch (err) {
+        console.error(`[${MODULE_NAME}] Failed to load sessions on open:`, err);
+        if (typeof toastr !== 'undefined') {
+            toastr.error(tFormat('Load failed: ${0}', err?.message || String(err)));
+        }
+    }
     if (sessions.length > 0) {
         // Load most recent session
         sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
@@ -1000,10 +909,34 @@ export async function openCardAppStudio(charId) {
     if (chatEl && conversationMessages.length > 0) {
         for (const msg of conversationMessages) {
             if (msg.role === 'user') {
-                renderChatMessage('user', msg.content);
+                renderChatMessage('user', msg.content, null, msg.attachments);
             } else if (msg.role === 'assistant' && msg.content) {
                 renderChatMessage('assistant', msg.content);
             }
+        }
+    }
+
+    // Mount shared image attachment tray onto the CardApp Studio composer
+    const composerEl = document.querySelector(`#${STUDIO_PANEL_LEFT_ID} .card-app-studio-composer`);
+    const studioInputEl = composerEl?.querySelector('[data-studio-input]');
+    const actionsEl = composerEl?.querySelector('.card-app-studio-composer-actions');
+    if (composerEl && studioInputEl) {
+        attachmentTray?.destroy();
+        attachmentTray = createImageAttachmentTray({
+            composerEl,
+            textareaEl: studioInputEl,
+            buttonClass: 'card-app-studio-att-btn',
+            onError: (msg) => {
+                if (typeof toastr !== 'undefined') toastr.error(msg);
+            },
+        });
+        composerEl.insertBefore(attachmentTray.trayEl, studioInputEl);
+        if (actionsEl) {
+            actionsEl.insertBefore(attachmentTray.fileInput, actionsEl.firstChild);
+            actionsEl.insertBefore(attachmentTray.attachButton, actionsEl.firstChild);
+        } else {
+            composerEl.appendChild(attachmentTray.fileInput);
+            composerEl.appendChild(attachmentTray.attachButton);
         }
     }
 
@@ -1016,8 +949,11 @@ export async function openCardAppStudio(charId) {
     console.log(`[${MODULE_NAME}] Studio opened for ${charId}`);
 }
 
-export async function closeCardAppStudio() {
+async function closeCardAppStudio() {
     if (!isStudioOpen) return;
+
+    attachmentTray?.destroy();
+    attachmentTray = null;
 
     // Destroy CM6 editor
     destroyCMEditor();
@@ -1039,10 +975,18 @@ export async function closeCardAppStudio() {
     // Save conversation before clearing state
     if (currentSessionId && conversationMessages.length > 0) {
         const summary = generateSessionSummary(conversationMessages);
-        await saveCurrentSession(currentSessionId, conversationMessages, summary);
+        try {
+            await saveCurrentSession(currentSessionId, conversationMessages, summary);
+        } catch (err) {
+            console.error(`[${MODULE_NAME}] Failed to save session on close:`, err);
+            if (typeof toastr !== 'undefined') {
+                toastr.error(formatSaveSessionsError(err?.reason, err?.hint));
+            }
+        }
     }
     isStudioOpen = false;
     currentCharId = null;
+    currentCharacter = null;
     currentAvatar = null;
     currentFile = null;
     fileList = [];
@@ -1192,7 +1136,7 @@ function getToolDisplay(name) {
     return map[name] || { icon: '🔧', label: name };
 }
 
-function renderChatMessage(role, content, toolInfo = null) {
+function renderChatMessage(role, content, toolInfo = null, attachments = []) {
     const chatEl = document.querySelector('[data-studio-chat]');
     if (!chatEl) return;
     const msgEl = document.createElement('div');
@@ -1207,9 +1151,15 @@ function renderChatMessage(role, content, toolInfo = null) {
     } else if (role === 'assistant') {
         msgEl.innerHTML = `<div class="card-app-studio-msg-content">${renderMarkdown(content)}</div>`;
     } else if (role === 'user') {
-        const pre = document.createElement('pre');
-        pre.textContent = content;
-        msgEl.appendChild(pre);
+        if (content) {
+            const pre = document.createElement('pre');
+            pre.textContent = content;
+            msgEl.appendChild(pre);
+        }
+        const attGrid = renderMessageAttachments(attachments);
+        if (attGrid) {
+            msgEl.appendChild(attGrid);
+        }
     } else {
         msgEl.textContent = content;
     }
@@ -1237,10 +1187,7 @@ function renderPendingApproval(batch) {
         const live    = batch?.live    || { files: {} };
         const newLive = batch?.newLive || { files: {} };
 
-        const parseBarePath = (opPath) => {
-            const m = /^files\["?([^"\]]+)"?\]$/.exec(String(opPath || ''));
-            return m ? m[1] : String(opPath || '');
-        };
+        const parseBarePath = parseCardAppFilePath;
 
         const sections = items.map(item => {
             const edit = item.edit;
@@ -1329,6 +1276,7 @@ function syncComposerState() {
     if (sendBtn) sendBtn.disabled = isSending;
     if (stopBtn) stopBtn.disabled = !isSending;
     if (input) input.disabled = isSending;
+    attachmentTray?.setDisabled(isSending);
 }
 
 /**
@@ -1338,7 +1286,14 @@ async function renderSessionList() {
     const listEl = document.querySelector('[data-studio-sessions-list]');
     if (!listEl) return;
 
-    const sessions = await loadAllSessions();
+    let sessions;
+    try {
+        sessions = await loadAllSessions();
+    } catch (err) {
+        console.error(`[${MODULE_NAME}] Failed to render session list:`, err);
+        listEl.innerHTML = `<div class="card-app-studio-empty">${escapeHtml(tFormat('Load failed: ${0}', err?.message || String(err)))}</div>`;
+        return;
+    }
 
     if (sessions.length === 0) {
         listEl.innerHTML = `<div class="card-app-studio-empty">${escapeHtml(t('No sessions yet'))}</div>`;
@@ -1385,24 +1340,29 @@ function toggleSessionsPanel() {
  * Create a new session.
  */
 async function createNewSession() {
-    // Save current session if it has messages
-    if (currentSessionId && conversationMessages.length > 0) {
-        const summary = generateSessionSummary(conversationMessages);
-        await saveCurrentSession(currentSessionId, conversationMessages, summary);
+    try {
+        // Save current session if it has messages
+        if (currentSessionId && conversationMessages.length > 0) {
+            const summary = generateSessionSummary(conversationMessages);
+            await saveCurrentSession(currentSessionId, conversationMessages, summary);
+        }
+
+        // Create new session
+        currentSessionId = generateSessionId();
+        conversationMessages = [];
+
+        // Clear chat UI
+        const chatEl = document.querySelector('[data-studio-chat]');
+        if (chatEl) chatEl.innerHTML = '';
+
+        // Update session list
+        await renderSessionList();
+
+        toastr.info(t('New session created'));
+    } catch (err) {
+        console.error(`[${MODULE_NAME}] Failed to create new session:`, err);
+        toastr.error(formatSaveSessionsError(err?.reason, err?.hint));
     }
-
-    // Create new session
-    currentSessionId = generateSessionId();
-    conversationMessages = [];
-
-    // Clear chat UI
-    const chatEl = document.querySelector('[data-studio-chat]');
-    if (chatEl) chatEl.innerHTML = '';
-
-    // Update session list
-    await renderSessionList();
-
-    toastr.info(t('New session created'));
 }
 
 /**
@@ -1428,7 +1388,7 @@ async function loadSessionById(sessionId) {
             chatEl.innerHTML = '';
             for (const msg of conversationMessages) {
                 if (msg.role === 'user') {
-                    renderChatMessage('user', msg.content);
+                    renderChatMessage('user', msg.content, null, msg.attachments);
                 } else if (msg.role === 'assistant' && msg.content) {
                     renderChatMessage('assistant', msg.content);
                 }
@@ -1473,14 +1433,32 @@ async function handleAISend() {
     const input = document.querySelector('[data-studio-input]');
     if (!input || !currentCharId) return;
     const userText = input.value.trim();
-    if (!userText || isSending) return;
-    input.value = '';
+    const hasPendingImages = Boolean(attachmentTray?.hasItems());
+    if ((!userText && !hasPendingImages) || isSending) return;
     isSending = true;
     const controller = new AbortController();
     activeAbortController = controller;
     syncComposerState();
-    renderChatMessage('user', userText);
+
+    let attachments = [];
+    if (hasPendingImages) {
+        try {
+            attachments = await attachmentTray.commit(
+                files => uploadChatAttachments(getContext(), files, { signal: controller.signal }),
+            );
+        } catch (err) {
+            isSending = false;
+            if (activeAbortController === controller) activeAbortController = null;
+            syncComposerState();
+            if (typeof toastr !== 'undefined') toastr.error(String(err?.message || err));
+            return;
+        }
+    }
+
+    input.value = '';
+    renderChatMessage('user', userText, null, attachments);
     let loadingEl = showLoadingMessage();
+    const messageCountBefore = conversationMessages.length;
     try {
         // Read preset config from CEA settings
         const ceaSettings = extension_settings?.character_editor_assistant || {};
@@ -1488,6 +1466,8 @@ async function handleAISend() {
         const apiProfileName = String(ceaSettings.requestApiPresetName || '').trim();
         const result = await sendAIMessage(currentCharId, conversationMessages, userText, {
             abortSignal: controller.signal,
+            character: currentCharacter,
+            attachments,
             llmPresetName,
             apiPresetName: apiProfileName,
             systemPrompt: ceaSettings.cardAppStudioSystemPrompt,
@@ -1532,6 +1512,9 @@ async function handleAISend() {
         }
     } catch (err) {
         if (loadingEl?.parentNode) loadingEl.remove();
+        if (conversationMessages.length === messageCountBefore && attachments.length > 0) {
+            await cleanupRemovedAttachments(attachments.map(a => a.path));
+        }
         renderChatMessage('assistant', err.message === 'Request aborted' ? t('(Request cancelled)') : tFormat('Error: ${0}', err.message));
     } finally {
         if (activeAbortController === controller) activeAbortController = null;
@@ -1539,11 +1522,15 @@ async function handleAISend() {
         syncComposerState();
         // Auto-save conversation with summary. Hot path — fires on every AI
         // turn — so suppress the toastr error to avoid spamming the user on
-        // a single transient failure. The warning still hits the console.
+        // a single transient failure. The error still hits the console.
         if (currentCharId && currentSessionId && conversationMessages.length > 0) {
             const summary = generateSessionSummary(conversationMessages);
-            await saveCurrentSession(currentSessionId, conversationMessages, summary, { silent: true });
-            await renderSessionList();
+            try {
+                await saveCurrentSession(currentSessionId, conversationMessages, summary);
+                await renderSessionList();
+            } catch (err) {
+                console.error(`[${MODULE_NAME}] Auto-save session failed:`, err);
+            }
         }
     }
 }
@@ -1580,14 +1567,22 @@ async function handleStudioClick(e) {
             handleAIStop();
             break;
         case 'clear-chat': {
-            conversationMessages = [];
-            if (currentSessionId) {
-                await deleteSession(currentSessionId);
+            try {
+                const livePaths = collectAttachmentPathsFromRecords(conversationMessages, { filter: isAiAttachmentPath });
+                if (currentSessionId) {
+                    await deleteSession(currentSessionId, livePaths);
+                } else {
+                    await cleanupRemovedAttachments(livePaths);
+                }
+                conversationMessages = [];
                 currentSessionId = generateSessionId();
+                const chatEl = document.querySelector('[data-studio-chat]');
+                if (chatEl) chatEl.innerHTML = '';
+                await renderSessionList();
+            } catch (err) {
+                console.error(`[${MODULE_NAME}] Failed to clear studio chat session:`, err);
+                toastr.error(tFormat('Delete failed: ${0}', err?.message || String(err)));
             }
-            const chatEl = document.querySelector('[data-studio-chat]');
-            if (chatEl) chatEl.innerHTML = '';
-            await renderSessionList();
             break;
         }
         case 'sessions-toggle':
@@ -1648,6 +1643,3 @@ function handleStudioKeydown(e) {
         return;
     }
 }
-
-// Export file API for AI tool execution (Commit 4)
-export { fetchFileList, fetchFileContent, saveFileContent, deleteFile, renameFile };

@@ -28,7 +28,6 @@ import {
 import { selected_group } from '../../group-chats.js';
 import {
     clamp,
-    debounce,
     deepMerge,
     delay,
     getBase64Async,
@@ -80,6 +79,7 @@ import {
     syncGenerationPresetFromSettings,
 } from './generation-presets.js';
 import { createLoraCatalog } from './lora/catalog.js';
+import { createCharacterPromptShareController, hasSharedCharacterPrompt } from './character-prompt-sharing.js';
 import { inspectReferenceSlots } from './reference/workflow.js';
 import { compileComfyWorkflowPromptPayload } from './comfy-workflow-graph.js';
 import { parseAspectRatio } from './aspect-ratio.js';
@@ -100,6 +100,7 @@ import {
     resolveSdConnectionBinding,
     validateBoundProfileForModelRefresh,
 } from './connection-binding.js';
+import { createSdGenerationTracker } from './generation-tracking.js';
 
 export { MODULE_NAME };
 
@@ -112,8 +113,41 @@ let activeGenerations = 0;
 /** @type {AbortController[]} */
 const generationAbortControllers = [];
 const trackedGenerationControllers = new Set();
-const controllerActivityLeases = new Map();
-const untrackedActivityLeases = [];
+
+const {
+    syncGenerationTrackingState,
+    startGenerationTracking,
+    endGenerationTracking,
+    endGenerationTrackingEarly,
+    registerAbortController,
+    unregisterAbortController,
+    generateBridgeImage,
+    generateServiceImage,
+    generateMediaSwipe,
+} = createSdGenerationTracker({
+    getContext: (...args) => getContext(...args),
+    getEventSource: () => eventSource,
+    getEventTypes: () => event_types,
+    t: (...args) => t(...args),
+    getActiveGenerations: () => activeGenerations,
+    setActiveGenerations: (next) => { activeGenerations = next; },
+    generationAbortControllers,
+    trackedGenerationControllers,
+    getSettings: () => extension_settings.sd,
+    transientSessionHeaders: (...args) => transientSessionHeaders(...args),
+    resolveSdConnectionBinding: (...args) => resolveSdConnectionBinding(...args),
+    getPrompt: (...args) => getPrompt(...args),
+    sendGenerationRequest: (...args) => sendGenerationRequest(...args),
+    refinePrompt: (...args) => refinePrompt(...args),
+    setTypeSpecificDimensions: (...args) => setTypeSpecificDimensions(...args),
+    restoreOriginalDimensions: (...args) => restoreOriginalDimensions(...args),
+    beginImageActivityJob: (...args) => beginImageActivityJob(...args),
+    isVideo: (...args) => isVideo(...args),
+    getGenerationMode: () => generationMode,
+    getInitiators: () => initiators,
+    MEDIA_TYPE,
+    MEDIA_SOURCE,
+});
 
 const sources = {
     horde: 'horde',
@@ -504,7 +538,44 @@ const defaultSettings = {
     img2img_enabled: false,
 };
 
-const writePromptFieldsDebounced = debounce(writePromptFields, debounce_timeout.relaxed);
+const characterPromptShareController = createCharacterPromptShareController({
+    getCharacters: () => getContext()?.characters ?? [],
+    getSelection: () => {
+        const context = getContext();
+        const isGroup = Boolean(selected_group);
+        if (isGroup || this_chid === undefined || this_chid === null || this_chid === '') {
+            return { characterId: null, character: null, isGroup };
+        }
+        const numericId = Number(this_chid);
+        if (!Number.isInteger(numericId) || numericId < 0) {
+            return { characterId: null, character: null, isGroup };
+        }
+        return {
+            characterId: numericId,
+            character: context?.characters?.[numericId] ?? null,
+            isGroup,
+        };
+    },
+    writeExtensionField,
+    debounceMs: debounce_timeout.relaxed,
+    setShareChecked: (checked) => {
+        $('#sd_character_prompt_share').prop('checked', Boolean(checked));
+    },
+    onFailure: (intent, { character, error }) => {
+        console.error('[SD] Failed to persist shared character prompt', {
+            intent,
+            avatar: character?.avatar || null,
+            error,
+        });
+        if (intent === 'unshare') {
+            toastr.error(t`Could not disable shared character image prompts on the character card. The shared prompts remain saved on the card.`);
+        } else if (intent === 'share') {
+            toastr.error(t`Could not save shared character image prompts to the character card. Your local prompt edits were kept.`);
+        } else {
+            toastr.error(t`Could not update shared character image prompts on the character card. Your local prompt edits were kept.`);
+        }
+    },
+});
 const isVideo = (/** @type {string} */ format) => VIDEO_EXTENSIONS.includes(String(format || '').trim().toLowerCase());
 
 /**
@@ -791,10 +862,12 @@ function getGenerationPresetBucket() {
 }
 
 function initializeGenerationPresets() {
+    // The default preset is synced with settings.json, so initial seeding uses
+    // a deterministic timestamp to avoid per-device first-pair conflicts.
     const bucket = normalizeGenerationPresets(getGenerationPresetBucket(), {
         currentConfig: pickGenerationConfig(extension_settings.sd),
         defaultName: t`Default`,
-        now: Date.now(),
+        now: 0,
     });
     extension_settings.sd.generationPresets = bucket;
     saveSettingsDebounced();
@@ -1211,89 +1284,8 @@ export function createIllustrationBridge() {
                 availableLoras,
             });
         },
-        async generateImage(prompt, {
-            characterName = '',
-            negativePrompt = '',
-            aspectRatio = undefined,
-            width = undefined,
-            height = undefined,
-            seed = undefined,
-            references = undefined,
-            characterPrompts = undefined,
-            attribution = 'active_chat',
-            subdir = undefined,
-            transientSessionId = undefined,
-            skipActivityTracking = false,
-            skipActivityLease = false,
-            signal = undefined,
-            loras = [],
-        } = {}) {
-            const controller = new AbortController();
-            const forwardAbort = () => controller.abort(signal?.reason);
-            if (signal?.aborted) {
-                forwardAbort();
-            } else {
-                signal?.addEventListener('abort', forwardAbort, { once: true });
-            }
-            if (controller.signal.aborted) {
-                signal?.removeEventListener('abort', forwardAbort);
-                const error = new Error('Image generation aborted.');
-                error.name = 'AbortError';
-                throw error;
-            }
-
-            transientSessionHeaders(transientSessionId);
-            const trackActivity = !skipActivityTracking && transientSessionId === undefined;
-            let capturedError = null;
-            if (trackActivity) {
-                const scope = attribution === 'none' ? 'global' : 'chat';
-                registerAbortController(controller);
-                startGenerationTracking(controller, { scope, skipActivityLease: Boolean(skipActivityLease) });
-            }
-            try {
-                const preparedPrompt = await getPrompt(generationMode.FREE, prompt, prompt, '', null);
-                const imagePath = await sendGenerationRequest(
-                    generationMode.FREE,
-                    preparedPrompt,
-                    negativePrompt || '',
-                    characterName,
-                    async () => {},
-                    initiators.tool,
-                    controller.signal,
-                    error => { capturedError = error; },
-                    null,
-                    loras,
-                    {
-                        aspectRatio,
-                        width,
-                        height,
-                        seed,
-                        references,
-                        characterPrompts,
-                        attribution,
-                        subdir,
-                        transientSessionId,
-                    },
-                );
-                if (capturedError) {
-                    throw capturedError;
-                }
-                if (controller.signal.aborted) {
-                    const error = new Error('Image generation aborted.');
-                    error.name = 'AbortError';
-                    throw error;
-                }
-                if (!imagePath) {
-                    throw new Error('Image generation returned no file path.');
-                }
-                return imagePath;
-            } finally {
-                signal?.removeEventListener('abort', forwardAbort);
-                if (trackActivity) {
-                    unregisterAbortController(controller);
-                    endGenerationTracking(controller);
-                }
-            }
+        async generateImage(prompt, options = {}) {
+            return await generateBridgeImage(prompt, options);
         },
     };
 }
@@ -1344,101 +1336,7 @@ export function createImageGenerationService() {
             return { id: match.id, name: match.name };
         },
         async generate(req = {}) {
-            transientSessionHeaders(req.transientSessionId);
-            try {
-                resolveSdConnectionBinding(extension_settings.sd, getContext());
-            } catch (error) {
-                toastr.error(String(error?.message || error), t`Image Generation`);
-                throw error;
-            }
-
-            const prompt = String(req.prompt || '').trim();
-            const negativePrompt = String(req.negativePrompt || '');
-            const loras = Array.isArray(req.loras) ? req.loras : [];
-            const context = getContext();
-            const defaultCharName = req.attribution === 'none'
-                ? ''
-                : (context.groupId
-                    ? context.groups?.find?.(g => g.id === context.groupId)?.id?.toString() || ''
-                    : context.characters?.[context.characterId]?.name || '');
-            const characterName = req.characterName !== undefined ? String(req.characterName || '') : defaultCharName;
-
-            const controller = new AbortController();
-            const forwardAbort = () => controller.abort(req.signal?.reason);
-            if (req.signal?.aborted) {
-                forwardAbort();
-            } else {
-                req.signal?.addEventListener('abort', forwardAbort, { once: true });
-            }
-            if (controller.signal.aborted) {
-                req.signal?.removeEventListener('abort', forwardAbort);
-                const error = new Error('Image generation aborted.');
-                error.name = 'AbortError';
-                throw error;
-            }
-
-            let capturedError = null;
-            let capturedMeta = { format: 'png', prefixedPrompt: prompt };
-            const trackActivity = !req.skipActivityTracking && req.transientSessionId === undefined;
-            if (trackActivity) {
-                const scope = req.attribution === 'none' ? 'global' : 'chat';
-                registerAbortController(controller);
-                startGenerationTracking(controller, { scope, skipActivityLease: Boolean(req.skipActivityLease) });
-            }
-            try {
-                const preparedPrompt = req.skipPromptPrefix
-                    ? prompt
-                    : await getPrompt(generationMode.FREE, prompt, prompt, '', null);
-                const imagePath = await sendGenerationRequest(
-                    generationMode.FREE,
-                    preparedPrompt,
-                    negativePrompt,
-                    characterName,
-                    async (_p, _img, _gt, _neg, _init, prefixedPrompt, format) => {
-                        capturedMeta = { format: format || 'png', prefixedPrompt };
-                    },
-                    initiators.tool,
-                    controller.signal,
-                    error => { capturedError = error; },
-                    null,
-                    loras,
-                    {
-                        aspectRatio: req.aspectRatio,
-                        width: req.width,
-                        height: req.height,
-                        seed: req.seed,
-                        references: req.references,
-                        characterPrompts: req.characterPrompts,
-                        attribution: req.attribution ?? 'active_chat',
-                        subdir: req.subdir,
-                        transientSessionId: req.transientSessionId,
-                        includePresetStyleReferences: req.includePresetStyleReferences,
-                    },
-                );
-                if (capturedError) {
-                    throw capturedError;
-                }
-                if (controller.signal.aborted) {
-                    const error = new Error('Image generation aborted.');
-                    error.name = 'AbortError';
-                    throw error;
-                }
-                if (!imagePath) {
-                    throw new Error('Image generation returned no file path.');
-                }
-                return {
-                    imagePath,
-                    format: capturedMeta.format,
-                    prompt: capturedMeta.prefixedPrompt,
-                    negativePrompt,
-                };
-            } finally {
-                req.signal?.removeEventListener('abort', forwardAbort);
-                if (trackActivity) {
-                    unregisterAbortController(controller);
-                    endGenerationTracking(controller);
-                }
-            }
+            return await generateServiceImage(req);
         },
     };
 }
@@ -1748,8 +1646,9 @@ async function onChatChanged() {
     let negativePrompt = key ? (extension_settings.sd.character_negative_prompts[key] || '') : '';
 
     const context = getContext();
-    const sharedPromptData = context?.characters[this_chid]?.data?.extensions?.sd_character_prompt;
-    const hasSharedData = sharedPromptData && typeof sharedPromptData === 'object';
+    const character = context?.characters?.[this_chid];
+    const sharedPromptData = character?.data?.extensions?.sd_character_prompt;
+    const hasSharedData = hasSharedCharacterPrompt(character);
 
     if (typeof sharedPromptData?.positive === 'string' && !characterPrompt && sharedPromptData.positive) {
         characterPrompt = sharedPromptData.positive;
@@ -1779,18 +1678,34 @@ async function adjustElementScrollHeight() {
 
 async function onCharacterPromptInput() {
     const key = getCharaFilename(this_chid);
-    extension_settings.sd.character_prompts[key] = $('#sd_character_prompt').val();
+    const positive = String($('#sd_character_prompt').val() ?? '');
+    const negative = String($('#sd_character_negative_prompt').val() ?? '');
+    if (key) {
+        extension_settings.sd.character_prompts[key] = positive;
+    }
     saveSettingsDebounced();
-    writePromptFieldsDebounced(this_chid);
+    characterPromptShareController.scheduleSharedPromptUpdate({
+        shareChecked: Boolean($('#sd_character_prompt_share').prop('checked')),
+        positive,
+        negative,
+    });
     if (CSS.supports('field-sizing', 'content')) return;
     await resetScrollHeight($(this));
 }
 
 async function onCharacterNegativePromptInput() {
     const key = getCharaFilename(this_chid);
-    extension_settings.sd.character_negative_prompts[key] = $('#sd_character_negative_prompt').val();
+    const positive = String($('#sd_character_prompt').val() ?? '');
+    const negative = String($('#sd_character_negative_prompt').val() ?? '');
+    if (key) {
+        extension_settings.sd.character_negative_prompts[key] = negative;
+    }
     saveSettingsDebounced();
-    writePromptFieldsDebounced(this_chid);
+    characterPromptShareController.scheduleSharedPromptUpdate({
+        shareChecked: Boolean($('#sd_character_prompt_share').prop('checked')),
+        positive,
+        negative,
+    });
     if (CSS.supports('field-sizing', 'content')) return;
     await resetScrollHeight($(this));
 }
@@ -3916,133 +3831,6 @@ function ensureSelectionExists(setting, selector) {
     }
 }
 
-function syncGenerationTrackingState() {
-    const activeControllers = new Set();
-    for (const controller of generationAbortControllers) {
-        if (controller instanceof AbortController && !controller.signal.aborted) {
-            activeControllers.add(controller);
-        }
-    }
-
-    const prevActive = activeGenerations;
-    activeGenerations = activeControllers.size;
-    console.debug(`SD: syncGenerationTrackingState, controllers=${generationAbortControllers.length}, activeGenerations: ${prevActive} → ${activeGenerations}`);
-}
-
-function acquireGenerationActivityLease(controller, { scope = 'chat', label = t`Image generation`, skipActivityLease = false } = {}) {
-    if (skipActivityLease) {
-        return;
-    }
-    const acquire = getContext()?.activityGuard?.acquire;
-    if (typeof acquire !== 'function') {
-        return;
-    }
-    const leaseOptions = {
-        source: 'sd:image',
-        label,
-        scope,
-    };
-    if (scope === 'chat' && controller instanceof AbortController) {
-        leaseOptions.onCancel = () => {
-            if (!controller.signal.aborted) {
-                controller.abort('Aborted by user');
-            }
-        };
-    }
-    const release = acquire(leaseOptions);
-    if (typeof release !== 'function') {
-        return;
-    }
-    if (controller instanceof AbortController) {
-        const previous = controllerActivityLeases.get(controller);
-        if (typeof previous === 'function') {
-            previous();
-        }
-        controllerActivityLeases.set(controller, release);
-    } else {
-        untrackedActivityLeases.push(release);
-    }
-}
-
-function releaseGenerationActivityLease(controller) {
-    if (controller instanceof AbortController) {
-        const release = controllerActivityLeases.get(controller);
-        if (release) {
-            controllerActivityLeases.delete(controller);
-            release();
-        }
-        return;
-    }
-    if (controller === null || controller === undefined) {
-        const release = untrackedActivityLeases.pop();
-        if (typeof release === 'function') {
-            release();
-        }
-    }
-}
-
-function startGenerationTracking(controller = null, { scope = 'chat', label = t`Image generation`, skipActivityLease = false } = {}) {
-    let added = false;
-    if (controller instanceof AbortController) {
-        const before = trackedGenerationControllers.size;
-        trackedGenerationControllers.add(controller);
-        added = trackedGenerationControllers.size > before;
-    } else {
-        // Untracked invocation (no controller) — still counts as one job for
-        // lifecycle bookkeeping so STARTED/ENDED stay paired.
-        added = true;
-    }
-    if (added) {
-        acquireGenerationActivityLease(controller, { scope, label, skipActivityLease });
-    }
-    syncGenerationTrackingState();
-    if (added) eventSource.emit(event_types.IMAGE_GENERATION_STARTED);
-}
-
-function endGenerationTracking(controller = null) {
-    let removed = false;
-    if (controller instanceof AbortController) {
-        removed = trackedGenerationControllers.delete(controller);
-    } else {
-        removed = true;
-    }
-    releaseGenerationActivityLease(controller);
-    syncGenerationTrackingState();
-    if (removed) eventSource.emit(event_types.IMAGE_GENERATION_ENDED);
-}
-
-function endGenerationTrackingEarly(controller) {
-    if (!(controller instanceof AbortController) || !trackedGenerationControllers.has(controller)) {
-        console.debug('SD: endGenerationTrackingEarly skipped, controller not tracked or invalid');
-        return;
-    }
-    console.debug('SD: endGenerationTrackingEarly called (abort event listener)');
-    releaseGenerationActivityLease(controller);
-    syncGenerationTrackingState();
-}
-
-export {
-    startGenerationTracking as _startGenerationTrackingForTest,
-    endGenerationTracking as _endGenerationTrackingForTest,
-    endGenerationTrackingEarly as _endGenerationTrackingEarlyForTest,
-    generateMediaSwipe as _generateMediaSwipeForTest,
-};
-
-function registerAbortController(controller) {
-    if (!(controller instanceof AbortController)) {
-        return;
-    }
-
-    generationAbortControllers.push(controller);
-}
-
-function unregisterAbortController(controller) {
-    const index = generationAbortControllers.lastIndexOf(controller);
-    if (index !== -1) {
-        generationAbortControllers.splice(index, 1);
-    }
-}
-
 function abortOneActiveGeneration(reason = 'Aborted by user') {
     console.debug(`SD: abortOneActiveGeneration called, reason="${reason}", controllers=${generationAbortControllers.length}, tracked=${trackedGenerationControllers.size}`);
     const tryAbort = (trackedOnly) => {
@@ -4460,7 +4248,13 @@ async function sendGenerationRequest(generationType, prompt, additionalNegativeP
         throw error;
     }
 
-    if (extension_settings.sd.source === sources.comfy && extension_settings.sd.comfy_type === comfyTypes.standard) {
+    const hasExplicitRefs = Array.isArray(structuredOptions?.references) && structuredOptions.references.length > 0;
+    const hasPresetStyleRefs = structuredOptions?.includePresetStyleReferences !== false
+        && Array.isArray(extension_settings.sd?.style_references)
+        && extension_settings.sd.style_references.length > 0;
+    if ((hasExplicitRefs || hasPresetStyleRefs)
+        && extension_settings.sd.source === sources.comfy
+        && extension_settings.sd.comfy_type === comfyTypes.standard) {
         await refreshComfyReferenceSlots();
     }
 
@@ -4594,6 +4388,7 @@ async function sendGenerationRequest(generationType, prompt, additionalNegativeP
             label: 'image-generation',
             onAttempt: (attempt, _err, _delay, maxRetries) => {
                 activity?.setRetry(attempt, maxRetries);
+                structuredOptions?.onRetry?.(attempt, maxRetries);
                 toastr.info(
                     t`Retrying image generation… (${attempt}/${maxRetries})`,
                     t`Image generation failed`,
@@ -6589,23 +6384,14 @@ async function onCharacterPromptShareInput() {
     }
 
     const shouldShare = !!$('#sd_character_prompt_share').prop('checked');
-
-    if (shouldShare) {
-        await writePromptFields(this_chid);
-    } else {
-        await writeExtensionField(this_chid, 'sd_character_prompt', null);
-    }
-}
-
-async function writePromptFields(characterId) {
-    const key = getCharaFilename(characterId);
-    const promptPrefix = key ? (extension_settings.sd.character_prompts[key] || '') : '';
-    const negativePromptPrefix = key ? (extension_settings.sd.character_negative_prompts[key] || '') : '';
-    const promptObject = {
-        positive: promptPrefix,
-        negative: negativePromptPrefix,
-    };
-    await writeExtensionField(characterId, 'sd_character_prompt', promptObject);
+    const key = getCharaFilename(this_chid);
+    const positive = key ? (extension_settings.sd.character_prompts[key] || '') : '';
+    const negative = key ? (extension_settings.sd.character_negative_prompts[key] || '') : '';
+    await characterPromptShareController.setShareEnabled({
+        shouldShare,
+        positive,
+        negative,
+    });
 }
 
 /**
@@ -6617,80 +6403,6 @@ async function writePromptFields(characterId) {
  * @param {AbortController} abortController - An AbortController to handle cancellation of the generation process.
  * @returns {Promise<MediaAttachment|null>} - A promise that resolves to the newly generated media attachment, or null if generation failed or was aborted.
  */
-async function generateMediaSwipe(mediaAttachment, message, onStart, onComplete, abortController = new AbortController()) {
-    const stopButton = document.getElementById('sd_stop_gen');
-    const generationType = mediaAttachment.generation_type ?? message?.extra?.generationType ?? generationMode.FREE;
-    let dimensions = { width: extension_settings.sd.width, height: extension_settings.sd.height };
-    extension_settings.sd.original_seed = extension_settings.sd.seed;
-    extension_settings.sd.seed = extension_settings.sd.seed >= 0 ? Math.round(Math.random() * (Math.pow(2, 32) - 1)) : -1;
-
-    /** @type {MediaAttachment} */
-    const result = {
-        url: '',
-        type: MEDIA_TYPE.IMAGE,
-        source: MEDIA_SOURCE.GENERATED,
-    };
-
-    const activityJob = beginImageActivityJob({
-        kind: 'generation',
-        abort: () => {
-            if (!abortController.signal.aborted) abortController.abort('Aborted by user');
-        },
-    });
-
-    try {
-        registerAbortController(abortController);
-        startGenerationTracking(abortController);
-        $(stopButton).show();
-        const callback = (_a, _b, _c, _d, _e, _f, format) => { result.type = isVideo(format) ? MEDIA_TYPE.VIDEO : MEDIA_TYPE.IMAGE; };
-        const savedPrompt = mediaAttachment.title ?? message.extra.title ?? '';
-        const savedNegative = mediaAttachment.negative ?? message.extra.negative ?? '';
-        const refineArgs = {
-            negative: savedNegative,
-            resolution: mediaAttachment.width && mediaAttachment.height ? `${mediaAttachment.width}x${mediaAttachment.height}` : null,
-        };
-        const prompt = await refinePrompt(savedPrompt, refineArgs);
-        dimensions = setTypeSpecificDimensions(generationType, refineArgs.resolution ? mediaAttachment : null);
-
-        const context = getContext();
-        const characterName = context.groupId
-            ? context.groups[Object.keys(context.groups).filter(x => context.groups[x].id === context.groupId)[0]]?.id?.toString()
-            : context.characters[context.characterId]?.name;
-
-        onStart();
-        result.url = await sendGenerationRequest(generationType, prompt, refineArgs.negative, characterName, callback, initiators.swipe, abortController.signal, null, activityJob);
-        result.generation_type = generationType;
-        result.title = prompt;
-        result.negative = refineArgs.negative;
-        if (refineArgs.resolution) {
-            result.width = mediaAttachment.width;
-            result.height = mediaAttachment.height;
-        }
-    } catch (error) {
-        if (!abortController.signal.aborted && error?.name !== 'AbortError') {
-            activityJob.setError(String(error?.message || error));
-        }
-        throw error;
-    } finally {
-        onComplete();
-        $(stopButton).hide();
-        endGenerationTracking(abortController);
-        unregisterAbortController(abortController);
-        restoreOriginalDimensions(dimensions);
-        extension_settings.sd.seed = extension_settings.sd.original_seed;
-        delete extension_settings.sd.original_seed;
-        if (abortController.signal.aborted) activityJob.finish('aborted');
-        else if (result.url) activityJob.finish('done');
-        else activityJob.finish('failed');
-    }
-
-    if (!result.url) {
-        return null;
-    }
-
-    return result;
-}
-
 /**
  * Handles the image swipe event to potentially generate a new image.
  * @param {object} param Parameters object

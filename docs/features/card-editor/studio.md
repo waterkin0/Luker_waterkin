@@ -8,10 +8,7 @@ See [Build a CardApp from scratch](/features/card-editor/walkthrough/) for a ful
 
 ## How to Open
 
-Two paths take you into Studio:
-
-1. **Extensions Panel → Character Card Editor Assistant → "&lt;/&gt; CardApp Studio" button**
-2. When the current character contains a CardApp, **"Open Editor" also goes straight to Studio** (instead of the [popup](/features/card-editor/popup))
+Open Studio with the **CardApp Studio** button in **Extensions Panel → Character Editor Assistant**. It opens for the current character, whether or not the card already carries a CardApp.
 
 ## Interface Layout
 
@@ -25,7 +22,7 @@ Studio uses a three-panel layout that overlays Luker's main UI:
 
 ### Left: AI Chat and Sessions
 
-The left panel hosts the Studio AI assistant. Every change to the CardApp originates here:
+The left panel hosts the Studio AI assistant. Every change to the CardApp originates here, and you can attach UI mockups or screenshots via **Attach images**, clipboard paste, or drag-and-drop; attached images stay in multi-turn context and are removed automatically when clearing chat or deleting sessions:
 
 ![Studio AI chat panel](/images/cardapp-studio/studio-ai-chat.png)
 
@@ -49,7 +46,7 @@ The right panel combines three sections:
 
 - Top — **Code editor** with automatic syntax highlighting per file type (HTML / JS / CSS / JSON, etc.); save and reload buttons in the upper right
 - Middle — **File list** with all CardApp files and their sizes; click to switch the editing target
-- Bottom — **Modification history** — version list, each row showing a version identifier, message, time, and a rollback button
+- Bottom — **Modification history** — Version list, each row showing version identifier, note, time, and a rollback button
 
 ## Supported Operations
 
@@ -101,8 +98,7 @@ Every AI change to a file requires approval. As in the popup, the interface show
 ## Session Management
 
 - Multiple development sessions; create / switch / delete
-- Each character keeps up to **20** sessions
-- Sessions are stored in character state and survive closing Studio
+- Session content is persisted in character state
 
 ## Version History {#version-history-git}
 

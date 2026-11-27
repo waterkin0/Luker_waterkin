@@ -14,8 +14,8 @@ describePg('PgEngine schema bootstrap', () => {
         if (harness) await harness.cleanup();
     });
 
-    test('CURRENT_SCHEMA_VERSION is 2', () => {
-        expect(CURRENT_SCHEMA_VERSION).toBe(2);
+    test('schema version includes world revisions and message rows', () => {
+        expect(CURRENT_SCHEMA_VERSION).toBe(3);
     });
 
     test('all expected tables exist (10 storage + _storage_meta)', async () => {
@@ -71,22 +71,22 @@ describePg('PgEngine schema bootstrap', () => {
         expect(r.rows[0].integrity).toBe('abc-123');
     });
 
-    test('_storage_meta.schema_version reads "2" after initSchema', async () => {
+    test('_storage_meta.schema_version includes world revisions after initSchema', async () => {
         const r = await harness.engine._pool.query(
             'SELECT value FROM _storage_meta WHERE "key" = \'schema_version\'',
         );
         expect(r.rows.length).toBe(1);
-        expect(r.rows[0].value).toBe('2');
+        expect(r.rows[0].value).toBe('3');
     });
 
     test('initSchema is idempotent — second call is a no-op', async () => {
         // First call already ran via ping. Second direct call must not throw.
         await expect(initSchema(harness.engine._pool)).resolves.toBeUndefined();
-        // And the version row stays at 2 (not duplicated, not bumped).
+        // The version row is not duplicated or advanced on another call.
         const r = await harness.engine._pool.query(
             'SELECT value FROM _storage_meta WHERE "key" = \'schema_version\'',
         );
         expect(r.rows.length).toBe(1);
-        expect(r.rows[0].value).toBe('2');
+        expect(r.rows[0].value).toBe('3');
     });
 });

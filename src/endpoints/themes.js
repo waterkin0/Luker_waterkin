@@ -61,6 +61,7 @@ router.get('/get', async (request, response) => {
             });
         }
         const handle = request.user.profile.handle;
+        await ensureLegacyThemesMigrated(handle);
         const result = await getNamedDocRepo().read(handle, 'themes', name);
         if (!result.exists) {
             return sendResourceReadError(response, {
@@ -145,10 +146,17 @@ router.post('/patch', async (request, response) => {
     try {
         const handle = request.user.profile.handle;
         const repo = getNamedDocRepo();
-        const existing = await repo.get(handle, 'themes', safeName);
-        if (!existing || typeof existing !== 'object' || Array.isArray(existing)) {
+        const readResult = await repo.read(handle, 'themes', safeName);
+        if (!readResult.exists) {
             return response.status(404).send({ error: 'Theme not found.', code: 'not_found' });
         }
+        if (!readResult.valid || !readResult.value || typeof readResult.value !== 'object' || Array.isArray(readResult.value)) {
+            return response.status(422).send({
+                error: readResult.detail || 'Theme document is not valid JSON.',
+                code: 'invalid_resource',
+            });
+        }
+        const existing = readResult.value;
         const sanitizedPatch = stripInternalThemeFields(patch);
         delete sanitizedPatch.name;
         const updated = { ...stripInternalThemeFields(existing) };
@@ -172,19 +180,27 @@ router.post('/patch', async (request, response) => {
 
 router.post('/delete', async (request, response) => {
     if (!request.body || !request.body.name) return response.sendStatus(400);
-    const name = String(request.body.name);
-    if (isBuiltinThemeName(name)) {
+    let safeName;
+    try {
+        safeName = assertSafeRepoName(request.body.name);
+    } catch (err) {
+        if (err instanceof InvalidArgumentError) {
+            return response.status(400).send({ error: err.message });
+        }
+        throw err;
+    }
+    if (isBuiltinThemeName(safeName)) {
         return response.status(403).send({
             error: 'Built-in themes are read-only and cannot be deleted.',
             code: 'builtin_theme_readonly',
         });
     }
     try {
-        await getNamedDocRepo().delete(request.user.profile.handle, 'themes', name, { strict: true });
+        await getNamedDocRepo().delete(request.user.profile.handle, 'themes', safeName, { strict: true });
         return response.sendStatus(200);
     } catch (err) {
         if (err instanceof NotFoundError) {
-            console.error('Theme file not found:', name);
+            console.error('Theme file not found:', safeName);
             return response.sendStatus(404);
         }
         console.error('Error deleting theme:', err);

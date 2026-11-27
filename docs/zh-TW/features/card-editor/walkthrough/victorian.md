@@ -32,7 +32,7 @@
 ![Studio 入口](/images/walkthrough/victorian/step-01-studio-entry.png)
 
 ::: tip Studio 也適用於未啟用 CardApp 的角色卡
-「角色卡編輯助手」對沒有 CardApp 的角色卡使用[普通彈窗](/zh-TW/features/card-editor/popup)，包含 CardApp 的角色卡使用 Studio。Studio 按鈕可以主動把任何卡引入 Studio，功能完整，涵蓋記憶圖節點類型、多 Agent 編排覆寫、正則指令碼、世界書和角色卡內容；普通彈窗只支援修改角色卡內容和世界書條目。
+**「CardApp Studio」按鈕可以為任意角色卡開啟 Studio**，完整支援記憶圖節點類型、多 Agent 編排覆蓋、正則指令碼、世界書與角色卡欄位。
 :::
 
 ## 2. 描述題材，由 Studio 提出方案

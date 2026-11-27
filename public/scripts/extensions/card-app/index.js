@@ -5,6 +5,7 @@
 import { createContainer, destroyContainer, injectScopedCSS, loadEntryModule, showError } from './loader.js';
 import { buildContext } from './context.js';
 import { activateRendererBridge, deactivateRendererBridge } from './renderer.js';
+import { i18n as t } from './i18n.js';
 
 const __ctx = Luker.getContext();
 const eventSource = __ctx.eventSource;
@@ -14,8 +15,6 @@ const getContext = Luker.getContext;
 const registerExtensionApi = __ctx.registerExtensionApi;
 const registerCardBindingSlot = __ctx.registerCardBindingSlot;
 const updateCharacterState = __ctx.updateCharacterState;
-const addLocaleData = __ctx.addLocaleData;
-const translate = __ctx.translate;
 
 const MODULE_NAME = 'card-app';
 
@@ -24,26 +23,10 @@ const MODULE_NAME = 'card-app';
 // without the user having to read DevTools or paste stack traces.
 const STUDIO_SESSION_NAMESPACE = 'cardapp_studio_sessions';
 
-function t(text) {
-    return translate(String(text || ''));
-}
-
-// Register i18n locale data (core runtime only; Studio i18n lives in the editor plugin)
-addLocaleData('zh-cn', {
-    'Enable CardApp': '启用 CardApp',
-    'Entry file': '入口文件',
-    'CardApp (card enablement)': 'CardApp（本卡开关）',
-    'Entry configured': '已配置入口文件',
-});
-addLocaleData('zh-tw', {
-    'Enable CardApp': '啟用 CardApp',
-    'Entry file': '入口檔案',
-    'CardApp (card enablement)': 'CardApp（本卡開關）',
-    'Entry configured': '已設定入口檔案',
-});
-
 // State
 let isCardAppActive = false;
+let isContainerMounted = false;
+let activationGeneration = 0;
 let currentCtx = null;
 
 /**
@@ -76,22 +59,31 @@ function getCharId() {
  * Activate CardApp for the current character.
  */
 async function activateCardApp() {
+    const generation = ++activationGeneration;
+    const isCurrent = () => generation === activationGeneration;
+
     const config = getCardAppConfig();
     const charId = getCharId();
     if (!config || !charId) return;
+
+    const contextSnapshot = getContext();
+    const avatar = String(contextSnapshot?.characters?.[contextSnapshot.characterId]?.avatar || '').trim();
 
     console.log(`[${MODULE_NAME}] Activating CardApp for character: ${charId}`);
 
     // 1. Create container and hide default chat UI
     const container = createContainer();
+    isContainerMounted = true;
 
     // 2. Load and inject scoped CSS (if any CSS files exist)
     try {
         const cssFiles = await findCSSFiles(charId, config);
+        if (!isCurrent()) return;
         for (const cssContent of cssFiles) {
             injectScopedCSS(cssContent);
         }
     } catch (err) {
+        if (!isCurrent()) return;
         console.warn(`[${MODULE_NAME}] Failed to load CSS:`, err);
     }
 
@@ -104,14 +96,24 @@ async function activateCardApp() {
     let initSucceeded = false;
     try {
         const module = await loadEntryModule(charId, entry);
+        if (!isCurrent()) return;
 
         if (typeof module.init !== 'function') {
             throw new Error('CardApp entry module does not export an init() function');
         }
 
         await module.init(ctx);
+        if (!isCurrent()) {
+            try {
+                ctx._dispose();
+            } catch (disposeErr) {
+                console.error(`[${MODULE_NAME}] Context dispose error:`, disposeErr);
+            }
+            return;
+        }
         initSucceeded = true;
     } catch (err) {
+        if (!isCurrent()) return;
         console.error(`[${MODULE_NAME}] Failed to initialize CardApp:`, err);
         showError(container, err, () => deactivateCardApp());
         // Record the error so the next CardApp Studio session can read it as a
@@ -131,19 +133,22 @@ async function activateCardApp() {
                 '',
                 'This is an automatic diagnostic from the CardApp loader. The CardApp on disk does not run as written. Please read the failing file, identify the cause from the stack above, and patch the file so init() completes without throwing.',
             ].join('\n');
-            await recordCardAppDiagnosticForStudio(content);
+            await recordCardAppDiagnosticForStudio(content, avatar);
         } catch (recordErr) {
             console.warn(`[${MODULE_NAME}] Failed to record CardApp init error for Studio:`, recordErr);
         }
+        if (!isCurrent()) return;
         // Still mark as active so deactivate can clean up
     }
+
+    if (!isCurrent()) return;
 
     // Hook console.error and unhandled rejections so post-init runtime errors
     // (and AI debug output via console.error) also flow back into the Studio
     // session. Installed only after init succeeds — init throws are recorded
     // explicitly above, no need to double-record via the wrapper.
     if (initSucceeded) {
-        installCardAppRuntimeErrorHooks();
+        installCardAppRuntimeErrorHooks(avatar);
     }
 
     // 5. Activate renderer bridge to push messages to CardApp
@@ -158,11 +163,15 @@ async function activateCardApp() {
  * without the user having to inspect DevTools.
  *
  * @param {string} content Pre-formatted diagnostic body
+ * @param {string} [targetAvatar] Bound character avatar to avoid cross-card misrouting
  */
-async function recordCardAppDiagnosticForStudio(content) {
-    const context = getContext();
-    const character = context?.characters?.[context.characterId];
-    const avatar = String(character?.avatar || '').trim();
+async function recordCardAppDiagnosticForStudio(content, targetAvatar = '') {
+    let avatar = String(targetAvatar || '').trim();
+    if (!avatar) {
+        const context = getContext();
+        const character = context?.characters?.[context.characterId];
+        avatar = String(character?.avatar || '').trim();
+    }
     if (!avatar) return;
 
     const diagnosticMessage = {
@@ -170,18 +179,15 @@ async function recordCardAppDiagnosticForStudio(content) {
         content: String(content || '').slice(0, 16000),
     };
 
+    let invalidFormat = false;
     const result = await updateCharacterState(avatar, STUDIO_SESSION_NAMESPACE, (current) => {
         let sessions = [];
-        if (current && Array.isArray(current.sessions)) {
+        if (current != null && Object.keys(current).length > 0) {
+            if (current.version !== 1 || !Array.isArray(current.sessions)) {
+                invalidFormat = true;
+                return null;
+            }
             sessions = current.sessions.map(s => ({ ...s, messages: Array.isArray(s.messages) ? s.messages.slice() : [] }));
-        } else if (current && Array.isArray(current.messages)) {
-            // Migrate legacy single-session format inline so we don't lose history.
-            sessions = [{
-                id: `migrated_${Date.now()}`,
-                messages: current.messages.slice(),
-                updatedAt: current.updatedAt || Date.now(),
-                summary: 'Migrated session',
-            }];
         }
 
         if (sessions.length === 0) {
@@ -200,9 +206,12 @@ async function recordCardAppDiagnosticForStudio(content) {
 
         return { version: 1, sessions };
     });
+    if (invalidFormat) {
+        console.error(`[${MODULE_NAME}] diagnostic record aborted: CardApp Studio session storage has an unrecognized format`);
+        return;
+    }
     if (!result?.ok) {
-        // Dev-only — diagnostic recording is best-effort and not user-visible.
-        console.warn(`[${MODULE_NAME}] diagnostic record failed: ${result?.reason || 'unknown'} ${result?.hint || ''}`.trim());
+        console.error(`[${MODULE_NAME}] diagnostic record failed: ${result?.reason || 'unknown'} ${result?.hint || ''}`.trim());
     }
 }
 
@@ -243,7 +252,7 @@ let cardAppUnhandledRejectionHandler = null;
  * originated diagnostics into the Studio session. Pass-through to the original
  * console.error so DevTools and other listeners continue to see the message.
  */
-function installCardAppRuntimeErrorHooks() {
+function installCardAppRuntimeErrorHooks(targetAvatar = '') {
     if (consoleErrorWrapper) return;
 
     originalConsoleError = console.error;
@@ -266,7 +275,7 @@ function installCardAppRuntimeErrorHooks() {
         recording = true;
         try {
             const content = `console.error from CardApp at ${new Date().toISOString()}:\n${argText}`;
-            void recordCardAppDiagnosticForStudio(content).catch(() => { /* swallow */ });
+            void recordCardAppDiagnosticForStudio(content, targetAvatar).catch(() => { /* swallow */ });
         } catch {
             // ignore formatting errors
         } finally {
@@ -281,7 +290,7 @@ function installCardAppRuntimeErrorHooks() {
         const message = String(reason?.message ?? (reason ?? ''));
         if (!isCardAppOriginatedStack(stack) && !isCardAppOriginatedStack(message)) return;
         const content = `unhandledrejection from CardApp at ${new Date().toISOString()}:\n${message}\n${stack}`;
-        void recordCardAppDiagnosticForStudio(content).catch(() => { /* swallow */ });
+        void recordCardAppDiagnosticForStudio(content, targetAvatar).catch(() => { /* swallow */ });
     };
     window.addEventListener('unhandledrejection', cardAppUnhandledRejectionHandler);
 }
@@ -331,7 +340,9 @@ async function findCSSFiles(charId, config) {
  * Deactivate the current CardApp.
  */
 async function deactivateCardApp() {
-    if (!isCardAppActive) return;
+    // Always invalidate any in-flight activateCardApp() before checking state.
+    activationGeneration += 1;
+    if (!isCardAppActive && !isContainerMounted && !currentCtx) return;
 
     console.log(`[${MODULE_NAME}] Deactivating CardApp`);
 
@@ -355,6 +366,7 @@ async function deactivateCardApp() {
     // Remove container and restore default UI
     destroyContainer();
 
+    isContainerMounted = false;
     isCardAppActive = false;
 }
 
@@ -431,7 +443,9 @@ registerCardBindingSlot({
         if (value.entry) {
             next.entry = value.entry;
         }
-        await context.writeExtensionField(characterId, 'card_app', next);
+        if (await context.writeExtensionField(characterId, 'card_app', next) === false) {
+            throw new Error('Failed to save CardApp binding');
+        }
     },
 });
 

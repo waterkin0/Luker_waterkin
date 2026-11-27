@@ -196,6 +196,13 @@ function makeHarness({
                 : s;
             return owner?.activePresetIds?.[m] || '';
         },
+        getPreset: (s, m, sc, id, opts = {}) => {
+            const owner = sc === 'character'
+                ? opts.context?.characters?.find(ch => ch.avatar === opts.avatar)?.data?.extensions?.orchestrator
+                : s;
+            const entry = owner?.presetLibraries?.[m]?.[id];
+            return entry ? clone(entry) : null;
+        },
         writeActivePreset: (s, m, sc, payload, opts = {}) => {
             const owner = sc === 'character'
                 ? opts.context?.characters?.find(ch => ch.avatar === opts.avatar)?.data?.extensions?.orchestrator
@@ -272,12 +279,12 @@ describe('orchestrator/lens/iterate-target.js', () => {
         expect(info.text).toContain('Spec mode block');
     });
 
-    test('character scope exposes lorebook writes and reset tools gated by hasOverride; global omits them', async () => {
+    test('global and character scopes expose lorebook writes while reset tools follow override ownership', async () => {
         const gHarness = makeHarness({ hasCharOverride: false });
         const gTools = (await gHarness.target.tools(makeSpecProfile(), 'global', gHarness.ctx)).map(t => t.function.name);
         expect(gTools).toContain(LOREBOOK_READ_TOOL_NAMES[0]);
         expect(gTools).toContain('inspect_bound_preset');
-        expect(gTools).not.toContain(LOREBOOK_WRITE_TOOL_NAMES[0]);
+        expect(gTools).toEqual(expect.arrayContaining(LOREBOOK_WRITE_TOOL_NAMES));
         expect(gTools).not.toContain('luker_orch_reset_live_to_blank');
         expect(gTools).not.toContain('luker_orch_reset_live_to_global');
 
@@ -763,5 +770,131 @@ describe('orchestrator/lens/iterate-target.js', () => {
         expect(h.target.targetKey({ scope: 'global', mode: 'spec', presetId: 'p1' })).not.toBe(
             h.target.targetKey({ scope: 'global', mode: 'spec', presetId: 'p2' }),
         );
+    });
+
+    test('activates character override and bases commit on global profile when an inactive default preset already exists on the card', async () => {
+        const gSpec = makeSpecProfile({
+            presets: {
+                distiller: { systemPrompt: 'Global distiller', userPromptTemplate: '', apiPresetName: '', promptPresetName: '' },
+                synthesizer: { systemPrompt: 'Global synth', userPromptTemplate: '', apiPresetName: '', promptPresetName: '' },
+            },
+        });
+        const staleCharSpec = makeSpecProfile({
+            presets: {
+                distiller: { systemPrompt: 'Stale inactive card distiller', userPromptTemplate: '', apiPresetName: '', promptPresetName: '' },
+                synthesizer: { systemPrompt: 'Stale inactive card synth', userPromptTemplate: '', apiPresetName: '', promptPresetName: '' },
+            },
+        });
+        const h = makeHarness({ mode: 'spec', hasCharOverride: false, globalProfile: gSpec });
+        // Pre-populate an inactive `default` preset on the character card (activePresetIds.spec is empty).
+        h.ctx.characters[0].data.extensions.orchestrator = {
+            presetLibraries: { spec: { default: { name: 'Default', ...staleCharSpec } } },
+            activePresetIds: { spec: '' },
+        };
+
+        const loaded = await h.target.load('character', h.ctx);
+        expect(loaded.target.hasOverride).toBe(false);
+        expect(loaded.live.presets.distiller.systemPrompt).toBe('Global distiller');
+
+        const edited = clone(loaded.live);
+        edited.presets.distiller.systemPrompt = 'Edited from global base';
+        await h.target.commit(loaded.target, loaded.live, edited, ['preset:distiller']);
+
+        const persistedExt = h.ctx.characters[0].data.extensions.orchestrator;
+        expect(persistedExt.activePresetIds.spec).toBe('default');
+        expect(persistedExt.presetLibraries.spec.default.presets.distiller.systemPrompt).toBe('Edited from global base');
+        // Non-edited unit must come from global base, NOT stale inactive card preset.
+        expect(persistedExt.presetLibraries.spec.default.presets.synthesizer.systemPrompt).toBe('Global synth');
+    });
+
+    test('undo reverts a newly created character card override cleanly', async () => {
+        const h = makeHarness({ mode: 'spec', hasCharOverride: false });
+        const loaded = await h.target.load('character', h.ctx);
+        expect(loaded.target.hasOverride).toBe(false);
+
+        const edited = clone(loaded.live);
+        edited.presets.distiller.systemPrompt = 'First card override prompt';
+        const outcome = await h.target.commit(loaded.target, loaded.live, edited, ['preset:distiller']);
+
+        expect(h.ctx.characters[0].data.extensions.orchestrator.presetLibraries.spec.default.presets.distiller.systemPrompt).toBe('First card override prompt');
+        expect(h.ctx.characters[0].data.extensions.orchestrator.activePresetIds.spec).toBe('default');
+
+        await outcome.undo();
+        expect(h.ctx.characters[0].data.extensions.orchestrator.presetLibraries.spec.default).toBeUndefined();
+        expect(h.ctx.characters[0].data.extensions.orchestrator.activePresetIds.spec).toBeUndefined();
+    });
+
+    test('applying multiple custom-tool proposals onto a card without a prior override preserves all tools', async () => {
+        const h = makeHarness({ mode: 'loop', hasCharOverride: false });
+        const loaded = await h.target.load('character', h.ctx);
+        const tools = await h.target.tools(loaded.live, 'character', h.ctx);
+        const bus = createIterateBus({ proposalKinds: h.target.proposalKinds });
+
+        let round = 0;
+        const result = await runIterateTurn({
+            messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: 'add two custom tools' }],
+            live: loaded.live,
+            tools,
+            bus,
+            isRead: h.target.isRead,
+            runRead: h.target.runRead,
+            runEdit: h.target.runEdit,
+            request: async () => {
+                round++;
+                if (round === 1) {
+                    return {
+                        text: '',
+                        calls: [
+                            {
+                                id: 't_a',
+                                name: 'luker_orch_set_custom_tool',
+                                args: {
+                                    name: 'tool_alpha',
+                                    description: 'Alpha',
+                                    mode: 'read',
+                                    parameters: { type: 'object', properties: {} },
+                                    body: 'return { a: 1 };',
+                                },
+                            },
+                            {
+                                id: 't_b',
+                                name: 'luker_orch_set_custom_tool',
+                                args: {
+                                    name: 'tool_beta',
+                                    description: 'Beta',
+                                    mode: 'read',
+                                    parameters: { type: 'object', properties: {} },
+                                    body: 'return { b: 2 };',
+                                },
+                            },
+                        ],
+                    };
+                }
+                return { text: 'Added both tools.', calls: [] };
+            },
+        });
+        expect(result.failed).toEqual([]);
+        const changes = buildTurnChanges({
+            base: loaded.live,
+            ai: result.live,
+            units: h.target.units,
+            bus: result.bus,
+            proposalIds: result.proposalIds,
+            kindAdapters: h.target.proposalKinds,
+        });
+        await commitTurnBatch({
+            target: h.target,
+            targetRef: loaded.target,
+            base: loaded.live,
+            ai: result.live,
+            keys: changes.map(c => c.key),
+            bus: result.bus,
+            proposalIds: result.proposalIds,
+            kindAdapters: h.target.proposalKinds,
+        });
+
+        const persisted = h.ctx.characters[0].data.extensions.orchestrator.presetLibraries.loop.default;
+        const names = (persisted.customTools || []).map(t => t.name).sort();
+        expect(names).toEqual(['tool_alpha', 'tool_beta']);
     });
 });

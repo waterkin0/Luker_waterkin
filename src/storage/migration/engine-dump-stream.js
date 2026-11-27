@@ -19,10 +19,16 @@ export function openEngineDumpStream(zipPath) {
                         try { zipfile.close(); } catch { /* best-effort */ }
                         return reject(streamErr);
                     }
-                    // Keep the zipfile alive until the consumer drains the
-                    // stream; close it on stream end / error.
-                    readStream.on('end', () => { try { zipfile.close(); } catch { /* ignore */ } });
-                    readStream.on('error', () => { try { zipfile.close(); } catch { /* ignore */ } });
+                    // Keep the ZIP open until the consumer finishes or cancels.
+                    let closed = false;
+                    const close = () => {
+                        if (closed) return;
+                        closed = true;
+                        zipfile.close();
+                    };
+                    readStream.once('end', close);
+                    readStream.once('error', close);
+                    readStream.once('close', close);
                     resolve(readStream);
                 });
             });

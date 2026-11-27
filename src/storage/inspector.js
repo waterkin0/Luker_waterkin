@@ -367,33 +367,21 @@ async function computeCategorySize(userRoot, category, context) {
 /**
  * 单类别 walk 的软超时上限 (毫秒)。
  *
- * 30 s = HTTP 客户端不合理等待阈值 · 触发时返回 null size 让前端标 ?
- *        并显示 tooltip · 不 abort walker (允许 background 完成 · 下次刷新
- *        可能因 fs cache 加热而不再超时)。
- *
- * 用 `let` 而非 `const` 以便测试专用 setter (__setCategoryWalkSoftTimeoutForTest)
- * 临时调低到 ms 级验证 wrapper 契约。生产代码不应改写此值。
+ * 30 s = HTTP 客户端等待上限 · 触发时返回 null size 让前端标 ?
+ *        并显示 tooltip · 不 abort walker (允许 background 完成)。
  */
-export let CATEGORY_WALK_SOFT_TIMEOUT_MS = 30_000;
-
-/**
- * 测试专用 · 临时改写单类别 walk 软超时 · 用完必须还原为 30_000。
- * 命名带 `__` 与 `ForTest` 双重前缀 · 生产代码不允许调用。
- */
-export function __setCategoryWalkSoftTimeoutForTest(ms) {
-    CATEGORY_WALK_SOFT_TIMEOUT_MS = ms;
-}
+export const CATEGORY_WALK_SOFT_TIMEOUT_MS = 30_000;
 
 /**
  * computeCategorySize 的软超时包装。
  * 超时时返回 { sizeBytes: null, childCount: 0, error: 'timeout' } ·
  * walker 本身 (computeCategorySize) 继续在后台跑,不 hard-abort。
  */
-async function withInspectionTimeout(task, fallback) {
+async function withInspectionTimeout(task, fallback, softTimeoutMs = CATEGORY_WALK_SOFT_TIMEOUT_MS) {
     let timer;
     try {
         return await Promise.race([task, new Promise(resolve => {
-            timer = setTimeout(() => resolve(fallback()), CATEGORY_WALK_SOFT_TIMEOUT_MS);
+            timer = setTimeout(() => resolve(fallback()), softTimeoutMs);
         })]);
     } finally {
         clearTimeout(timer);
@@ -411,13 +399,13 @@ async function readSqlInspection(context, read) {
     }
 }
 
-export function computeCategorySizeWithTimeout(userRoot, category, context) {
+export function computeCategorySizeWithTimeout(userRoot, category, { context, softTimeoutMs = CATEGORY_WALK_SOFT_TIMEOUT_MS } = {}) {
     return withInspectionTimeout(computeCategorySize(userRoot, category, context), () => {
         console.warn(
-            `storage-inspector: category ${category.key} walk exceeded ${CATEGORY_WALK_SOFT_TIMEOUT_MS}ms, returning null size`,
+            `storage-inspector: category ${category.key} walk exceeded ${softTimeoutMs}ms, returning null size`,
         );
         return { sizeBytes: null, childCount: 0, error: 'timeout' };
-    });
+    }, softTimeoutMs);
 }
 
 function categoryEntry(category, { sizeBytes, childCount, error, partial }) {
@@ -439,9 +427,9 @@ function categoryEntry(category, { sizeBytes, childCount, error, partial }) {
  * L0 (打开 Inspector 时的第一层) · 返回全 10 类 total + quota。
  * 并行 walk 每类 · 各类间独立超时不影响其它类。
  */
-async function summarizeUser(userRoot, user, adminSettings, context) {
+async function summarizeUser(userRoot, user, adminSettings, { context, softTimeoutMs } = {}) {
     const entries = await Promise.all(CATEGORIES.map(async category =>
-        categoryEntry(category, await computeCategorySizeWithTimeout(userRoot, category, context))));
+        categoryEntry(category, await computeCategorySizeWithTimeout(userRoot, category, { context, softTimeoutMs }))));
     const quotaRaw = getEffectiveUserQuotaBytes(user, adminSettings);
     const quotaBytes = quotaRaw >= 0 ? quotaRaw : null;
     const usedBytes = entries.reduce((sum, entry) => sum + (entry.sizeBytes ?? 0), 0);
@@ -454,14 +442,14 @@ async function summarizeUser(userRoot, user, adminSettings, context) {
 
 export function enumerateStorageAccounts(users, adminSettings, engine) {
     return runWithConcurrency(users.map(({ user, root }) => async () => {
-        const { quota } = await summarizeUser(root, user, adminSettings, storageContext(engine, user.handle));
+        const { quota } = await summarizeUser(root, user, adminSettings, { context: storageContext(engine, user.handle) });
         return quota;
     }), 8);
 }
 
-export async function enumerateRoot(userRoot, user, adminSettings, engine) {
+export async function enumerateRoot(userRoot, user, adminSettings, { engine, softTimeoutMs } = {}) {
     const context = storageContext(engine, user?.handle);
-    const { entries, quota } = await summarizeUser(userRoot, user, adminSettings, context);
+    const { entries, quota } = await summarizeUser(userRoot, user, adminSettings, { context, softTimeoutMs });
 
     return {
         target: { type: 'self', handle: user?.handle ?? null },
@@ -1414,7 +1402,7 @@ export async function resolvePath(userRoot, pathArr, opts) {
     const context = storageContext(opts.engine, opts.target?.handle ?? opts.user?.handle);
     // Dispatch
     if (pathArr.length === 0) {
-        return enumerateRoot(userRoot, opts.user, opts.adminSettings, opts.engine);
+        return enumerateRoot(userRoot, opts.user, opts.adminSettings, { engine: opts.engine });
     }
     const [categoryKey, ...deeper] = pathArr;
 
@@ -1507,7 +1495,7 @@ export async function enumerateAggregateRoot(users, adminSettings, engine) {
         const context = storageContext(engine, u.handle);
         for (const cat of CATEGORIES) {
             tasks.push(async () => {
-                const usage = await computeCategorySizeWithTimeout(u.root, cat, context);
+                const usage = await computeCategorySizeWithTimeout(u.root, cat, { context });
                 return { catKey: cat.key, ...usage };
             });
         }
@@ -1557,7 +1545,7 @@ export async function enumerateAggregateCategory(users, categoryKey, engine) {
         throw new StorageInspectorError('E_INVALID_PATH', `unknown category: ${categoryKey}`);
     }
     const userSizes = await runWithConcurrency(users.map(u => async () => {
-        const usage = await computeCategorySizeWithTimeout(u.root, cat, storageContext(engine, u.handle));
+        const usage = await computeCategorySizeWithTimeout(u.root, cat, { context: storageContext(engine, u.handle) });
         return { handle: u.handle, ...usage };
     }), 20);
     const entries = userSizes

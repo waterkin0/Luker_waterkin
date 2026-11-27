@@ -26,6 +26,7 @@ globalThis.Luker = {
         },
         extensionSettings,
         saveSettings: async () => {},
+        saveSettingsDebounced: () => {},
     }),
 };
 
@@ -126,7 +127,11 @@ describe('editor-persist — character writes land in the card active slot', () 
             // persistOrchestratorCharacterExtension calls ctx.writeExtensionField
             // (passed through context). The extensions.js mock above is here
             // for any transitive imports; the real write happens via ctx.
-            writeExtensionField: async (id, key, value) => { writes.push({ id, key, value }); },
+            writeExtensionField: async (id, key, value) => {
+                const resolved = typeof value === 'function' ? value(character.data.extensions[key]) : value;
+                character.data.extensions[key] = resolved;
+                writes.push({ id, key, value: resolved });
+            },
         };
         await persist.persistCharacterLoopEditor(ctx, extensionSettings.orchestrator, 'alice.png', {
             editor: { mode: 'loop', system_prompt: 'NEW-CARD-LOOP', tools: {}, max_rounds: 8, wall_clock_budget_ms: 60000 },
@@ -152,7 +157,11 @@ describe('editor-persist — character writes land in the card active slot', () 
         };
         const ctx = {
             characters: [character],
-            writeExtensionField: async (id, key, value) => { writes.push({ id, key, value }); },
+            writeExtensionField: async (id, key, value) => {
+                const resolved = typeof value === 'function' ? value(character.data.extensions[key]) : value;
+                character.data.extensions[key] = resolved;
+                writes.push({ id, key, value: resolved });
+            },
         };
         await persist.persistCharacterLoopEditor(ctx, extensionSettings.orchestrator, 'bob.png', {
             editor: { mode: 'loop', system_prompt: 'X', tools: {}, max_rounds: 8, wall_clock_budget_ms: 60000, enabled: true },
@@ -161,5 +170,144 @@ describe('editor-persist — character writes land in the card active slot', () 
         // The enabled flag no longer exists — the payload must not carry it.
         expect(writes[0].value.overrideEnabled).toBeUndefined();
         expect(writes[0].value.activePresetIds.loop).toBeTruthy();
+    });
+
+    test('persistCharacterLoopEditor passes an updater so concurrent sibling mode edits survive', async () => {
+        const character = {
+            avatar: 'carol.png',
+            name: 'Carol',
+            data: { extensions: { orchestrator: {} } },
+        };
+        let passedFunction = false;
+        const ctx = {
+            characters: [character],
+            writeExtensionField: async (id, key, value) => {
+                passedFunction = typeof value === 'function';
+                const concurrentState = {
+                    presetLibraries: { director: { d1: { name: 'Director 1' } } },
+                    activePresetIds: { director: 'd1' },
+                };
+                const resolved = typeof value === 'function' ? value(concurrentState) : value;
+                character.data.extensions[key] = resolved;
+                writes.push({ id, key, value: resolved });
+            },
+        };
+        await persist.persistCharacterLoopEditor(ctx, extensionSettings.orchestrator, 'carol.png', {
+            editor: { mode: 'loop', system_prompt: 'CONCURRENT-LOOP', tools: {}, max_rounds: 6, wall_clock_budget_ms: 60000 },
+        });
+        expect(passedFunction).toBe(true);
+        expect(writes[0].value.presetLibraries.director.d1).toEqual({ name: 'Director 1' });
+        expect(writes[0].value.activePresetIds.director).toBe('d1');
+        expect(writes[0].value.presetLibraries.loop.default.system_prompt).toBe('CONCURRENT-LOOP');
+    });
+
+    test('persistOrchestratorCharacterExtension maps null updater return to UNSET_VALUE instead of literal null', async () => {
+        const unsetSentinel = Symbol('test-unset');
+        const character = {
+            avatar: 'dana.png',
+            name: 'Dana',
+            data: { extensions: { orchestrator: { override: { mode: 'loop' } } } },
+        };
+        const recorded = [];
+        const ctx = {
+            constants: { unset: unsetSentinel },
+            characters: [character],
+            writeExtensionField: async (id, key, value) => {
+                const resolved = typeof value === 'function'
+                    ? await value(structuredClone(character.data.extensions[key]))
+                    : value;
+                recorded.push({ id, key, value: resolved });
+                if (resolved === unsetSentinel) {
+                    delete character.data.extensions[key];
+                } else {
+                    character.data.extensions[key] = resolved;
+                }
+                return true;
+            },
+        };
+
+        const syncOk = await persist.persistOrchestratorCharacterExtension(ctx, 0, () => null);
+        expect(syncOk).toBe(true);
+        expect(recorded).toHaveLength(1);
+        expect(recorded[0].value).toBe(unsetSentinel);
+        expect(Object.prototype.hasOwnProperty.call(character.data.extensions, 'orchestrator')).toBe(false);
+
+        character.data.extensions.orchestrator = { override: { mode: 'spec' } };
+        const asyncOk = await persist.persistOrchestratorCharacterExtension(ctx, 0, async () => null);
+        expect(asyncOk).toBe(true);
+        expect(recorded).toHaveLength(2);
+        expect(recorded[1].value).toBe(unsetSentinel);
+        expect(Object.prototype.hasOwnProperty.call(character.data.extensions, 'orchestrator')).toBe(false);
+    });
+
+    test('setCharacterActivePresetForSavedMode validates avatar, mode, preset ownership, clearing, and persistence failure', async () => {
+        const makeLibraries = () => ({
+            override: { mode: 'loop' },
+            presetLibraries: {
+                spec: {},
+                agenda: {},
+                director: {},
+                loop: {
+                    reef_watch: { name: 'Reef watch', system_prompt: 'Keep the reef watch.', tools: {} },
+                    tide_log: { name: 'Tide log', system_prompt: 'Keep the tide log.', tools: {} },
+                },
+            },
+            activePresetIds: { spec: '', agenda: '', director: '', loop: 'reef_watch' },
+        });
+        const cardA = { avatar: 'watch-a.png', name: 'Maren', data: { extensions: { orchestrator: makeLibraries() } } };
+        const cardB = { avatar: 'watch-b.png', name: 'Outer', data: { extensions: { orchestrator: makeLibraries() } } };
+        const cardEmpty = { avatar: 'no-watch.png', name: 'Empty', data: { extensions: { orchestrator: {} } } };
+        const settings = { executionMode: 'spec' };
+        let shouldPersistSucceed = true;
+        const writeCalls = [];
+        const ctx = {
+            characters: [cardA, cardB, cardEmpty],
+            characterId: 0,
+            extensionSettings: { orchestrator: settings },
+            writeExtensionField: async (id, key, updater) => {
+                writeCalls.push({ id, key });
+                if (!shouldPersistSucceed) return false;
+                const current = structuredClone(ctx.characters[id].data.extensions[key] || {});
+                ctx.characters[id].data.extensions[key] = typeof updater === 'function' ? await updater(current) : updater;
+                return true;
+            },
+        };
+
+        // Invalid avatar, missing saved mode, unknown preset, and Object.prototype property reject without writing
+        expect(await persist.setCharacterActivePresetForSavedMode(ctx, settings, 'missing.png', 'tide_log'))
+            .toEqual({ ok: false, mode: '', reason: 'character_not_found' });
+        expect(await persist.setCharacterActivePresetForSavedMode(ctx, settings, 'no-watch.png', 'tide_log'))
+            .toEqual({ ok: false, mode: '', reason: 'no_saved_mode' });
+        expect(await persist.setCharacterActivePresetForSavedMode(ctx, settings, 'watch-a.png', 'storm_drill'))
+            .toEqual({ ok: false, mode: 'loop', reason: 'preset_not_found' });
+        expect(await persist.setCharacterActivePresetForSavedMode(ctx, settings, 'watch-a.png', 'constructor'))
+            .toEqual({ ok: false, mode: 'loop', reason: 'preset_not_found' });
+        expect(writeCalls).toEqual([]);
+        expect(settings.executionMode).toBe('spec');
+
+        // Persist failure leaves stored activePresetIds and executionMode untouched
+        shouldPersistSucceed = false;
+        expect(await persist.setCharacterActivePresetForSavedMode(ctx, settings, 'watch-a.png', 'tide_log'))
+            .toEqual({ ok: false, mode: 'loop', reason: 'persist_failed' });
+        expect(cardA.data.extensions.orchestrator.activePresetIds.loop).toBe('reef_watch');
+        expect(settings.executionMode).toBe('spec');
+
+        // Valid switch on selected and unselected cards preserves presetLibraries; clearing resets activePresetId to ''
+        shouldPersistSucceed = true;
+        const preservedLibs = structuredClone(cardA.data.extensions.orchestrator.presetLibraries);
+        expect(await persist.setCharacterActivePresetForSavedMode(ctx, settings, 'watch-a.png', 'tide_log'))
+            .toEqual({ ok: true, mode: 'loop' });
+        expect(cardA.data.extensions.orchestrator.activePresetIds.loop).toBe('tide_log');
+        expect(cardA.data.extensions.orchestrator.presetLibraries).toEqual(preservedLibs);
+        expect(settings.executionMode).toBe('loop');
+
+        expect(await persist.setCharacterActivePresetForSavedMode(ctx, settings, 'watch-b.png', 'tide_log'))
+            .toEqual({ ok: true, mode: 'loop' });
+        expect(cardB.data.extensions.orchestrator.activePresetIds.loop).toBe('tide_log');
+
+        expect(await persist.setCharacterActivePresetForSavedMode(ctx, settings, 'watch-a.png', ''))
+            .toEqual({ ok: true, mode: 'loop' });
+        expect(cardA.data.extensions.orchestrator.activePresetIds.loop).toBe('');
+        expect(cardA.data.extensions.orchestrator.presetLibraries).toEqual(preservedLibs);
     });
 });

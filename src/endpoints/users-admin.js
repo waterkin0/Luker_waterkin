@@ -12,6 +12,8 @@ import {
     saveAdminSettings,
 } from '../admin-settings.js';
 import { checkForNewContent, CONTENT_TYPES } from './content-manager.js';
+import { flushSettingsBackups } from './settings.js';
+import { flushChatBackups } from './chats.js';
 import {
     KEY_PREFIX,
     toKey,
@@ -290,8 +292,12 @@ router.post('/update/start', requireAdminMiddleware, async (_request, response) 
 
 router.post('/update/apk-latest', requireAdminMiddleware, async (request, response) => {
     try {
+        const abis = Array.isArray(request.body?.abis)
+            ? request.body.abis.map(abi => String(abi || '').trim()).filter(Boolean)
+            : [];
         const release = await fetchLatestApkReleaseInfo({
             includePrerelease: request.body?.includePrerelease === true,
+            abis,
         });
         return response.json(release);
     } catch (error) {
@@ -1394,6 +1400,18 @@ async function runStorageMigration(request, preflight) {
     let targetBackupPath = _migrationState?.targetBackupPath ?? null;
     // Report an active migration during setup and until the lock is released.
     _migrationActive = true;
+    let readOnlyAcquired = false;
+    const closeDestEngine = async () => {
+        const engineToClose = destEngine;
+        destEngine = null;
+        if (engineToClose?.close) {
+            try {
+                await engineToClose.close();
+            } catch (closeErr) {
+                console.error('Failed to close migration destination engine:', closeErr);
+            }
+        }
+    };
     try {
         heartbeat = startHeartbeat({ dataRoot, holderId: lockHolderId });
 
@@ -1470,38 +1488,35 @@ async function runStorageMigration(request, preflight) {
         const toRun = pendingHandles(_migrationState);
 
         setReadOnly(true);
-        try {
-            for (const handle of toRun) {
-                markStart(_migrationState, handle, new Date().toISOString());
-                try {
-                    const onProgress = (event) => {
-                        // Each runner-emitted stage carries (stage, counts) so
-                        // /storage/status surfaces per-user progress while the
-                        // migration is mid-flight.
-                        markStage(_migrationState, handle, {
-                            stage: event?.stage ?? null,
-                            counts: event?.counts ?? null,
-                        }, new Date().toISOString());
-                    };
-                    const stats = await runner.migrateUser(handle, { onProgress });
-                    markDone(_migrationState, handle, new Date().toISOString(), {
-                        settings: stats.settings,
-                        presets: stats.presets,
-                        preset_states: stats.preset_states,
-                        worlds: stats.worlds,
-                        chats: stats.chats,
-                        chat_states: stats.chat_states,
-                        named_docs: stats.named_docs,
-                        groups: stats.groups,
-                        stats: stats.stats,
-                    });
-                } catch (err) {
-                    markFailed(_migrationState, handle, err?.message || String(err), new Date().toISOString());
-                    console.error(`Storage migration error for ${handle}:`, err);
-                }
+        readOnlyAcquired = true;
+        for (const handle of toRun) {
+            markStart(_migrationState, handle, new Date().toISOString());
+            try {
+                const onProgress = (event) => {
+                    // Each runner-emitted progress update carries (stage, counts)
+                    // so /storage/status surfaces per-user progress while the
+                    // migration is mid-flight.
+                    markStage(_migrationState, handle, {
+                        stage: event?.stage ?? null,
+                        counts: event?.counts ?? null,
+                    }, new Date().toISOString());
+                };
+                const stats = await runner.migrateUser(handle, { onProgress });
+                markDone(_migrationState, handle, new Date().toISOString(), {
+                    settings: stats.settings,
+                    presets: stats.presets,
+                    preset_states: stats.preset_states,
+                    worlds: stats.worlds,
+                    chats: stats.chats,
+                    chat_states: stats.chat_states,
+                    named_docs: stats.named_docs,
+                    groups: stats.groups,
+                    stats: stats.stats,
+                });
+            } catch (err) {
+                markFailed(_migrationState, handle, err?.message || String(err), new Date().toISOString());
+                console.error(`Storage migration error for ${handle}:`, err);
             }
-        } finally {
-            setReadOnly(false);
         }
 
         if (!isAllDone(_migrationState)) {
@@ -1515,7 +1530,22 @@ async function runStorageMigration(request, preflight) {
             }, 500);
         }
 
-        // All users done — swap engine + persist config.
+        // All users done — drain pending settings autosaves before swapping
+        // storage and closing oldEngine so no queued backup runs against a
+        // closed engine or holds a stale autosave entry.
+        const flushOutcomes = await Promise.allSettled(handles.map(async handle => {
+            const directories = getUserDirectories(handle);
+            await flushChatBackups(directories.backups);
+            await flushSettingsBackups(directories.root);
+        }));
+        for (let i = 0; i < flushOutcomes.length; i += 1) {
+            if (flushOutcomes[i].status === 'rejected') {
+                console.error(`Backup flush failed for ${handles[i]} before storage swap:`, flushOutcomes[i].reason);
+            }
+        }
+
+        await closeDestEngine();
+
         const oldEngine = sourceEngine;
         await initStorage({
             mode: targetMode,
@@ -1524,7 +1554,11 @@ async function runStorageMigration(request, preflight) {
             postgres: postgresConfig,
         });
         if (oldEngine?.close) {
-            try { await oldEngine.close(); } catch { /* best-effort */ }
+            try {
+                await oldEngine.close();
+            } catch (closeErr) {
+                console.error('Failed to close previous storage engine:', closeErr);
+            }
         }
         _lastMigrationAt = new Date().toISOString();
         const finalPerUser = _migrationState.perUser;
@@ -1572,12 +1606,13 @@ async function runStorageMigration(request, preflight) {
         // would re-write the lockfile after release rms it). `stopHeartbeat`
         // is null-safe so this is fine even if we never got that far.
         try {
-            if (destEngine?.close) await destEngine.close();
-        } catch { /* best-effort */ } finally {
+            await closeDestEngine();
+        } finally {
             stopHeartbeat(heartbeat);
             try {
                 await releaseMigrationLock({ dataRoot, holderId: lockHolderId });
             } finally {
+                if (readOnlyAcquired) setReadOnly(false);
                 _migrationActive = false;
             }
         }

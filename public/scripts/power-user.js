@@ -28,8 +28,6 @@ import {
     doNewChat,
     online_status,
     messageFormatting,
-    extension_prompt_types,
-    extension_prompt_roles,
     deleteMessage,
     settingsReady,
     name2,
@@ -37,8 +35,9 @@ import {
     getThumbnailUrl,
 } from '../script.js';
 import { hasActiveSource, hasKeepAliveHold, subscribeActivityGuard } from './activity-guard.js';
+import { createMobileKeepAliveController, selectRandomCharacter } from './lib/mobile-keep-alive-controller.js';
 import { getPipViewStatus, updatePipView } from './luker-pip-view.js';
-import { isMobile, initMovingUI, favsToHotswap, shouldSendOnEnter } from './RossAscends-mods.js';
+import { isMobile, initMovingUI, favsToHotswap, shouldSendOnEnter, autoFitSendTextAreaDebounced } from './RossAscends-mods.js';
 import {
     getActiveKeepAliveMode,
     getAvailableWebModes,
@@ -54,6 +53,7 @@ import {
     setPipPrimingEnabled,
 } from './luker-keep-alive.js';
 import { initAppEndpointControls } from './app-endpoint-controls.js';
+import { applyComposerDraftLayout, refreshComposerDraftLayout } from './composer-draft-layout.js';
 import {
     groups,
 } from './group-chats.js';
@@ -86,7 +86,7 @@ import { accountStorage } from './util/AccountStorage.js';
 import { extractDominantColor, generateThemePalette, deriveBackgroundName } from './util/ThemeGenerator.js';
 import { DEFAULT_REASONING_TEMPLATE, loadReasoningTemplates } from './reasoning.js';
 import { bindModelTemplates } from './chat-templates.js';
-import { IMAGE_OVERSWIPE, MEDIA_DISPLAY } from './constants.js';
+import { extension_prompt_roles, extension_prompt_types, IMAGE_OVERSWIPE, MEDIA_DISPLAY } from './constants.js';
 import { setFrontendConsoleDebugLoggingEnabled } from './frontend-log-manager.js';
 import { setAndroidDebugRecordingEnabled, isAndroidDebugTrailAvailable, getAndroidDebugRecordingActualState } from './luker-android-debug-trail.js';
 import { t, translate } from './i18n.js';
@@ -95,6 +95,7 @@ import { createThemeManager } from './theme-manager.js';
 import { getBackgroundPath, isCustomBackgroundUrl } from './backgrounds.js';
 import { downloadCurrentSelfProfileReport, setSelfProfilerPreference, syncSelfProfilerEnabled } from './self-profiler.js';
 import { registerDebugMenuAction, setDebugMenuToggleState } from './debug-export.js';
+import { isSummaryResourceEntry, readNamedDocument, readPresetDocument } from './named-resource-read.js';
 import { persona_description_positions as _persona_description_positions } from './personas.js';
 
 export const toastPositionClasses = [
@@ -229,6 +230,7 @@ export const power_user = {
     allow_name2_display: false,
     immersive_mode_last_state: false,
     immersive_mode_keep_top_bar: false,
+    expand_composer_on_long_draft: true,
     luker_mobile_keep_alive_android_enabled: false,
     luker_mobile_keep_alive_harmony_enabled: false,
     luker_mobile_keep_alive_ios_enabled: false,
@@ -423,18 +425,24 @@ const themeManager = createThemeManager({
             $textarea.val(next);
         }
         themeManager.applyCustomStyleTag(next);
+        refreshComposerDraftLayout();
         syncIosSystemBarsColor();
     },
     onPalettesApplied: (themeName, palettes) => {
         syncThemePalettes(themeName, palettes);
+        refreshComposerDraftLayout();
         syncThemeChromeColors();
     },
     onBuiltinWriteBlocked: (field, themeName) => {
         console.warn(`Ignored write to "${field}" on read-only built-in theme "${themeName}". Create an editable copy first.`);
     },
     onStylesheetLoaded: () => {
+        refreshComposerDraftLayout();
         syncThemeChromeColors();
         syncIosSystemBarsColor();
+    },
+    onPatchError: (error) => {
+        toastr.error(String(error?.message || error), t`Theme could not be saved`);
     },
 });
 
@@ -646,10 +654,37 @@ function sampleCompositeBarColor(selectors, fallbackCssColor) {
     return `rgb(${Math.round(acc.r)}, ${Math.round(acc.g)}, ${Math.round(acc.b)})`;
 }
 
+const pendingIosBarSyncStyleLinks = new WeakSet();
+
+function scheduleIosSystemBarsSyncAfterPendingStylesheets() {
+    if (typeof document === 'undefined') {
+        return;
+    }
+    // WebKit defers active stylesheet recalculation while any <link rel="stylesheet">
+    // is still loading, causing getComputedStyle() after style.innerHTML mutations
+    // to read pre-update colors. Re-sync once in-flight stylesheets settle.
+    const links = document.querySelectorAll('link[rel~="stylesheet" i]');
+    for (const link of links) {
+        if (link.disabled || link.sheet || pendingIosBarSyncStyleLinks.has(link)) {
+            continue;
+        }
+        pendingIosBarSyncStyleLinks.add(link);
+        const onSettle = () => {
+            pendingIosBarSyncStyleLinks.delete(link);
+            link.removeEventListener('load', onSettle);
+            link.removeEventListener('error', onSettle);
+            syncIosSystemBarsColor();
+        };
+        link.addEventListener('load', onSettle);
+        link.addEventListener('error', onSettle);
+    }
+}
+
 function syncIosSystemBarsColor() {
     if (!canUseIosSystemBarsColorBridge()) {
         return;
     }
+    scheduleIosSystemBarsSyncAfterPendingStylesheets();
     const fallback = getEffectiveThemeColor();
     const baseSelectors = [document.documentElement, document.body, '#bg1'];
     const topVisible = ['#top-bar', '#top-settings-holder'].some((sel) => {
@@ -700,70 +735,42 @@ function syncMobileKeepAliveCheckbox() {
     $('#luker_mobile_keep_alive').prop('checked', checked);
 }
 
-// Web audio, HarmonyOS, and iOS keep-alive are activity-scoped: while the setting
-// is enabled, any active keepAlive lease in activity-guard enters the mode (web
-// audio builds the oscillator + <audio> + MediaSession; HarmonyOS/iOS mark the
-// generation active so the shell holds a continuous task in the background) and
-// when the last keep-alive lease releases, exiting is scheduled after a grace
-// window so chained rounds do not tear down between steps.
-const SCOPED_KEEP_ALIVE_DEACTIVATE_GRACE_MS = 10000;
-let scopedKeepAliveDeactivateTimer = null;
+const mobileKeepAliveController = createMobileKeepAliveController({
+    getPowerUser: () => power_user,
+    getCharacters: () => characters,
+    getChat: () => chat,
+    getThisChid: () => this_chid,
+    getName2: () => name2,
+    getThumbnailUrl: (...args) => getThumbnailUrl(...args),
+    eventSource: {
+        on: (...args) => eventSource.on(...args),
+    },
+    getEventTypes: () => event_types,
+    saveSettingsDebounced: (...args) => saveSettingsDebounced(...args),
+    isMobile: (...args) => isMobile(...args),
+    shouldSendOnEnter: (...args) => shouldSendOnEnter(...args),
+    getActiveKeepAliveMode: (...args) => getActiveKeepAliveMode(...args),
+    getKeepAlivePlatform: (...args) => getKeepAlivePlatform(...args),
+    hasNativeKeepAliveBridge: (...args) => hasNativeKeepAliveBridge(...args),
+    initKeepAlive: (...args) => initKeepAlive(...args),
+    isKeepAliveSupported: (...args) => isKeepAliveSupported(...args),
+    isPipWindowOpen: (...args) => isPipWindowOpen(...args),
+    onKeepAliveStateChanged: (...args) => onKeepAliveStateChanged(...args),
+    setKeepAliveMode: (...args) => setKeepAliveMode(...args),
+    setPipPrimingEnabled: (...args) => setPipPrimingEnabled(...args),
+    getPipViewStatus: (...args) => getPipViewStatus(...args),
+    updatePipView: (...args) => updatePipView(...args),
+    hasActiveSource: (...args) => hasActiveSource(...args),
+    hasKeepAliveHold: (...args) => hasKeepAliveHold(...args),
+    subscribeActivityGuard: (...args) => subscribeActivityGuard(...args),
+    syncMobileKeepAliveCheckbox: (...args) => syncMobileKeepAliveCheckbox(...args),
+    t: (...args) => t(...args),
+});
 
-/**
- * @returns {'audio'|'harmony'|'ios'|null} the generation-scoped mode enabled on this device
- */
-function getScopedKeepAliveMode() {
-    const platform = getKeepAlivePlatform();
-    if (platform === 'web' && power_user.luker_mobile_keep_alive_web_audio_enabled) return 'audio';
-    if (platform === 'harmony' && power_user.luker_mobile_keep_alive_harmony_enabled) return 'harmony';
-    if (platform === 'ios' && power_user.luker_mobile_keep_alive_ios_enabled) return 'ios';
-    return null;
-}
-
-export function scopedKeepAliveShouldHold() {
-    return hasKeepAliveHold();
-}
-
-function scopedKeepAliveActivationSync() {
-    const mode = getScopedKeepAliveMode();
-    if (!mode) return;
-    if (scopedKeepAliveShouldHold()) {
-        if (scopedKeepAliveDeactivateTimer) {
-            clearTimeout(scopedKeepAliveDeactivateTimer);
-            scopedKeepAliveDeactivateTimer = null;
-        }
-        if (getActiveKeepAliveMode() !== mode) {
-            setKeepAliveMode(mode).catch((error) => {
-                console.warn(`[Luker] Failed to enter ${mode} keep-alive`, error);
-            });
-        } else if (mode === 'harmony' || mode === 'ios') {
-            // Native leases can expire while a generation is still running.
-            // Re-arm on every in-flight transition so the next generation
-            // starts a fresh lease instead of trusting the stale active mode.
-            setKeepAliveMode(mode).catch((error) => {
-                console.warn(`[Luker] Failed to renew ${mode} keep-alive`, error);
-            });
-        }
-    } else if (!scopedKeepAliveDeactivateTimer) {
-        scopedKeepAliveDeactivateTimer = setTimeout(() => {
-            scopedKeepAliveDeactivateTimer = null;
-            if (scopedKeepAliveShouldHold()) return;
-            const active = getActiveKeepAliveMode();
-            if (active === 'audio' || active === 'harmony' || active === 'ios') {
-                setKeepAliveMode('off').catch((error) => {
-                    console.warn(`[Luker] Failed to exit ${active} keep-alive`, error);
-                });
-            }
-        }, SCOPED_KEEP_ALIVE_DEACTIVATE_GRACE_MS);
-    }
-}
-
-function cancelScopedKeepAliveDeactivateTimer() {
-    if (scopedKeepAliveDeactivateTimer) {
-        clearTimeout(scopedKeepAliveDeactivateTimer);
-        scopedKeepAliveDeactivateTimer = null;
-    }
-}
+export const scopedKeepAliveShouldHold = (...args) => mobileKeepAliveController.scopedKeepAliveShouldHold(...args);
+const cancelScopedKeepAliveDeactivateTimer = (...args) => mobileKeepAliveController.cancelScopedKeepAliveDeactivateTimer(...args);
+export const syncPipReopenBanner = (...args) => mobileKeepAliveController.syncPipReopenBanner(...args);
+export const syncMobileKeepAliveUi = (...args) => mobileKeepAliveController.syncMobileKeepAliveUi(...args);
 
 /**
  * The shell that accepts the external link policy, or null when the page runs
@@ -803,224 +810,6 @@ function syncExternalLinkPolicyUi() {
     $row.show();
     $('#luker_open_external_links_in_browser').prop('checked', !!power_user.luker_open_external_links_in_browser);
     pushExternalLinkPolicy(power_user.luker_open_external_links_in_browser);
-}
-
-// Closing the PiP window (including tapping it to return to the page) must not
-// switch keep-alive off: iOS closes it every time the user comes back. PiP can
-// only be reopened from a user tap, so the taps that start a generation reopen
-// it. This also restores PiP after a page reload.
-const PIP_REOPEN_SELECTOR = '#send_but, #mes_continue, #mes_impersonate, #option_regenerate, #option_continue, #option_impersonate, .swipe_right';
-
-function reopenPipFromGesture() {
-    if (getKeepAlivePlatform() !== 'web' || !power_user.luker_mobile_keep_alive_web_pip_enabled) return;
-    if (isPipWindowOpen()) return;
-    setKeepAliveMode('pip')
-        .then(() => {
-            syncMobileKeepAliveCheckbox();
-            syncPipReopenBanner();
-        })
-        .catch((error) => {
-            console.warn('[Luker] Failed to reopen PiP keep-alive', error);
-        });
-}
-
-function reopenPipOnGenerationTap(event) {
-    // Auto-continue and scripted triggers dispatch clicks without a user
-    // gesture; WebKit rejects the PiP request and the attempt is wasted.
-    if (event.isTrusted === false) return;
-    if (!(event.target instanceof Element) || !event.target.closest(PIP_REOPEN_SELECTOR)) return;
-    reopenPipFromGesture();
-}
-
-// Enter sends the message without a click, so the keydown itself is the
-// gesture that can reopen PiP.
-function reopenPipOnGenerationKey(event) {
-    if (event.isTrusted === false || event.isComposing || event.key !== 'Enter') return;
-    if (event.shiftKey || event.ctrlKey || event.altKey) return;
-    if (!(event.target instanceof Element) || !event.target.closest('#send_textarea')) return;
-    if (!shouldSendOnEnter()) return;
-    reopenPipFromGesture();
-}
-
-// Tapping the PiP window to return to the page closes it, and a generation that
-// is already running has no tap left to reopen it. This button is that tap.
-let pipReopenBanner = null;
-
-function ensurePipReopenBanner() {
-    if (pipReopenBanner) return pipReopenBanner;
-    pipReopenBanner = $('<button></button>')
-        .attr({ id: 'luker_pip_reopen', type: 'button' })
-        .addClass('menu_button')
-        .text(t`Restore Picture-in-Picture`)
-        .css({
-            position: 'fixed',
-            left: '50%',
-            // Clear the message input so the stop button stays reachable.
-            bottom: 'calc(88px + env(safe-area-inset-bottom, 0px))',
-            transform: 'translateX(-50%)',
-            zIndex: 40000,
-            display: 'none',
-        })
-        .on('click', () => {
-            setKeepAliveMode('pip')
-                .then(() => {
-                    syncMobileKeepAliveCheckbox();
-                    syncPipReopenBanner();
-                })
-                .catch((error) => {
-                    console.warn('[Luker] Failed to restore PiP keep-alive', error);
-                    toastr.warning(t`Picture-in-Picture could not be restored. Tap the page and try again.`);
-                });
-        });
-    $('body').append(pipReopenBanner);
-    return pipReopenBanner;
-}
-
-export function syncPipReopenBanner() {
-    // Quiet generations and ambient request-baseline calls run silently and
-    // never surface in the PiP window, while explicit non-core long tasks
-    // still prompt the user to restore it.
-    const visibleGeneration = getPipViewStatus() === 'generating'
-        || hasKeepAliveHold({
-            excludeAmbient: true,
-            excludeSources: ['core:generation', 'core:generation-quiet', 'core:group-generation'],
-        });
-    const shouldShow = getKeepAlivePlatform() === 'web'
-        && !!power_user.luker_mobile_keep_alive_web_pip_enabled
-        && visibleGeneration
-        && !isPipWindowOpen();
-    if (!shouldShow) {
-        pipReopenBanner?.hide();
-        return;
-    }
-    ensurePipReopenBanner().show();
-}
-
-// Feeds the PiP keep-alive window: who is replying, the status and the tail of
-// the reply. Updates are throttled inside the view, so per-token calls are fine.
-function syncPipViewCharacter() {
-    const character = this_chid !== undefined ? characters[this_chid] : null;
-    updatePipView({
-        name: character?.name || name2 || '',
-        avatarUrl: character?.avatar ? getThumbnailUrl('avatar', character.avatar) : '',
-    });
-}
-
-let pipGenerationStopped = false;
-
-// The single listener owned by keep-alive: the generation-scoped modes follow
-// activity-guard leases, the PiP window closes out its reply status when core
-// generation finishes, and the restore button tracks both.
-function onActivityGuardChanged() {
-    scopedKeepAliveActivationSync();
-    if (!hasActiveSource('core:generation') && !hasActiveSource('core:group-generation') && !pipGenerationStopped && getPipViewStatus() === 'generating') {
-        updatePipView({ status: 'done' });
-    }
-    syncPipReopenBanner();
-}
-
-function initPipViewFeed() {
-    pipGenerationStopped = false;
-    syncPipViewCharacter();
-    eventSource.on(event_types.CHAT_CHANGED, () => {
-        pipGenerationStopped = false;
-        syncPipViewCharacter();
-        updatePipView({ status: 'idle', text: '' });
-        syncPipReopenBanner();
-    });
-    eventSource.on(event_types.GENERATION_AFTER_COMMANDS, (type, _params, dryRun) => {
-        if (dryRun || type === 'quiet') return;
-        pipGenerationStopped = false;
-        syncPipViewCharacter();
-        updatePipView({ status: 'generating', text: '' });
-        syncPipReopenBanner();
-    });
-    eventSource.on(event_types.STREAM_TOKEN_RECEIVED, (text) => {
-        if (pipGenerationStopped) return;
-        updatePipView({ status: 'generating', text: String(text || '') });
-    });
-    eventSource.on(event_types.MESSAGE_RECEIVED, (messageId) => {
-        // A stopped generation still persists its partial reply; keep the
-        // "Stopped" status instead of reporting it as completed.
-        if (pipGenerationStopped) return;
-        const message = chat[messageId];
-        if (!message || message.is_user) return;
-        updatePipView({ name: message.name || name2 || '', status: 'done', text: String(message.mes || '') });
-        syncPipReopenBanner();
-    });
-    eventSource.on(event_types.IMPERSONATE_READY, (text) => {
-        pipGenerationStopped = false;
-        updatePipView({ status: 'done', text: String(text || '') });
-        syncPipReopenBanner();
-    });
-    eventSource.on(event_types.GENERATION_STOPPED, () => {
-        pipGenerationStopped = true;
-        updatePipView({ status: 'stopped' });
-        syncPipReopenBanner();
-    });
-}
-
-export function syncMobileKeepAliveUi() {
-    // isMobile() gates the entire subsystem, not just UI visibility. The
-    // audio-mode setting persists in settings.json across devices; if a user
-    // enables it on their phone and then loads the same account on a desktop
-    // browser, initKeepAlive() would report platform === 'web' (AudioContext
-    // exists everywhere) and the in-flight listener would enter
-    // audio mode on every generation — pausing the user's Spotify/YouTube
-    // and showing a MediaSession card, with no UI to turn it off. Skip init
-    // entirely on non-mobile so the persisted flag is inert off-device. A
-    // native app shell bridge identifies the device regardless of the UA.
-    if (!isMobile() && !hasNativeKeepAliveBridge()) {
-        $('#luker_mobile_keep_alive').closest('label.checkbox_label').hide();
-        return;
-    }
-
-    if (!syncMobileKeepAliveUi._initialized) {
-        initKeepAlive();
-        setPipPrimingEnabled(!!power_user.luker_mobile_keep_alive_web_pip_enabled);
-        subscribeActivityGuard(onActivityGuardChanged);
-        document.addEventListener('click', reopenPipOnGenerationTap, true);
-        document.addEventListener('keydown', reopenPipOnGenerationKey, true);
-        document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'visible') syncPipReopenBanner();
-        });
-        initPipViewFeed();
-        onKeepAliveStateChanged(() => {
-            // Reflect whatever the module says is currently in effect — the user closing the
-            // PiP window from the OS UI or autoplay being denied both land here.
-            const active = getActiveKeepAliveMode();
-            const platform = getKeepAlivePlatform();
-            if (platform === 'android') {
-                power_user.luker_mobile_keep_alive_android_enabled = active === 'android';
-                saveSettingsDebounced();
-            }
-            syncMobileKeepAliveCheckbox();
-            syncPipReopenBanner();
-        });
-        syncMobileKeepAliveUi._initialized = true;
-    }
-    const supported = isKeepAliveSupported();
-    const $row = $('#luker_mobile_keep_alive').closest('label.checkbox_label');
-    $row.toggle(supported);
-    syncMobileKeepAliveCheckbox();
-    syncPipReopenBanner();
-
-    if (!supported) return;
-
-    const platform = getKeepAlivePlatform();
-
-    // Android bridge accepts toggling without a user gesture: restore immediately.
-    if (
-        platform === 'android'
-        && power_user.luker_mobile_keep_alive_android_enabled
-        && getActiveKeepAliveMode() !== 'android'
-    ) {
-        setKeepAliveMode('android')
-            .then(syncMobileKeepAliveCheckbox)
-            .catch((error) => {
-                console.warn('[Luker] Failed to restore Android background keep-alive', error);
-            });
-    }
 }
 
 /**
@@ -1107,7 +896,7 @@ async function applyMobileKeepAliveFromUser(checked) {
     }
 
     if (getKeepAlivePlatform() === 'harmony') {
-        // Takes effect on the next GENERATION_STARTED, like web audio mode.
+        // Takes effect on the next generation, like web audio mode.
         power_user.luker_mobile_keep_alive_harmony_enabled = true;
         saveSettingsDebounced();
         syncMobileKeepAliveCheckbox();
@@ -1123,7 +912,7 @@ async function applyMobileKeepAliveFromUser(checked) {
     }
 
     // Web platform: ask which mode. Audio only takes effect on the next
-    // GENERATION_STARTED — the toggle click itself is the user gesture that
+    // generation — the toggle click itself is the user gesture that
     // would be required, but we don't want to claim audio focus until there's
     // an actual generation to keep alive.
     let pipAttempt = null;
@@ -1153,7 +942,7 @@ async function applyMobileKeepAliveFromUser(checked) {
         }
         setPipPrimingEnabled(true);
     } else {
-        // audio: just flag the setting on. The next GENERATION_STARTED enters
+        // audio: just flag the setting on. The next generation enters
         // audio mode automatically; nothing should happen right now.
         power_user.luker_mobile_keep_alive_web_audio_enabled = true;
         power_user.luker_mobile_keep_alive_web_pip_enabled = false;
@@ -1558,6 +1347,19 @@ function switchReducedMotion() {
 function switchCompactInputArea() {
     $('#send_form').toggleClass('compact', power_user.compact_input_area);
     $('#compact_input_area').prop('checked', power_user.compact_input_area);
+    refreshComposerDraftLayout();
+}
+
+function syncSendTextareaHeightAfterWrap() {
+    if (!CSS.supports('field-sizing', 'content')) {
+        autoFitSendTextAreaDebounced();
+    }
+}
+
+function switchExpandComposerOnLongDraft() {
+    const enabled = Boolean(power_user.expand_composer_on_long_draft);
+    $('#expand_composer_on_long_draft').prop('checked', enabled);
+    applyComposerDraftLayout(enabled, { onWrapChange: syncSendTextareaHeightAfterWrap });
 }
 
 function switchSwipeNumAllMessages() {
@@ -2207,12 +2009,17 @@ function applyCustomCSS() {
         $textarea.val(cssText);
     }
     themeManager.applyCustomStyleTag(cssText);
+    refreshComposerDraftLayout();
     syncThemeActionControls();
     syncIosSystemBarsColor();
 }
 
 function applyBlurStrength() {
+    const blurStrength = Number(power_user.blur_strength);
+    const hasBlur = Number.isFinite(blurStrength) && blurStrength > 0;
     document.documentElement.style.setProperty('--blurStrength', String(power_user.blur_strength));
+    document.documentElement.style.setProperty('--SmartThemeBackdropFilter', hasBlur ? 'blur(var(--SmartThemeBlurStrength))' : 'none');
+    document.documentElement.style.setProperty('--SmartThemeBackdropFilter2x', hasBlur ? 'blur(calc(var(--SmartThemeBlurStrength) * 2))' : 'none');
     $('#blur_strength_counter').val(power_user.blur_strength);
     $('#blur_strength').val(power_user.blur_strength);
 }
@@ -2227,10 +2034,12 @@ function applyFontScale(type) {
     //this is to allow forced setting on page load, theme swap, etc
     if (type === 'forced') {
         document.documentElement.style.setProperty('--fontScale', String(power_user.font_scale));
+        refreshComposerDraftLayout();
     } else {
         //this is to prevent the slider from updating page in real time
         $('#font_scale').off('mouseup touchend').on('mouseup touchend', () => {
             document.documentElement.style.setProperty('--fontScale', String(power_user.font_scale));
+            refreshComposerDraftLayout();
         });
     }
 
@@ -2278,12 +2087,47 @@ function showMediaDisplayReloadPrompt() {
     );
 }
 
+let applyThemeSeq = 0;
+
 async function applyTheme(name) {
-    await themeManager.flushPendingPatch();
-    const theme = await themeManager.ensureThemeLoaded(name);
+    const seq = ++applyThemeSeq;
+    const restoreActiveBuiltinStylesheet = async () => {
+        if (seq !== applyThemeSeq) return;
+        const activeTheme = themeManager.getActiveTheme();
+        try {
+            await themeManager.mountBuiltinStylesheet(activeTheme?.builtin ? activeTheme.builtin_stylesheet : '');
+        } catch (restoreErr) {
+            console.error('Failed to restore active built-in theme stylesheet:', restoreErr);
+        }
+    };
+    let theme;
+    try {
+        await themeManager.flushPendingPatch();
+        if (seq !== applyThemeSeq) {
+            return false;
+        }
+        theme = await themeManager.ensureThemeLoaded(name);
+    } catch (error) {
+        await restoreActiveBuiltinStylesheet();
+        throw error;
+    }
+    if (seq !== applyThemeSeq) {
+        return false;
+    }
 
     if (!theme) {
-        return;
+        await restoreActiveBuiltinStylesheet();
+        return false;
+    }
+
+    try {
+        await themeManager.mountBuiltinStylesheet(theme.builtin ? theme.builtin_stylesheet : '');
+    } catch (error) {
+        await restoreActiveBuiltinStylesheet();
+        throw error;
+    }
+    if (seq !== applyThemeSeq) {
+        return false;
     }
 
     themeManager.setActiveTheme(theme);
@@ -2488,19 +2332,49 @@ async function applyTheme(name) {
         }
     }
 
-    await themeManager.mountBuiltinStylesheet(theme.builtin ? theme.builtin_stylesheet : '');
     applyCustomCSS();
     syncThemePalettes(theme.name, normalizeThemePalettes(theme.palettes));
     syncThemeChromeColors();
 
     console.log('theme applied: ' + name);
+    return true;
 }
 
+let movingUIPresetSelectionToken = 0;
+let contextPresetSelectionToken = 0;
+
 async function applyMovingUIPreset(name) {
-    await resetMovablePanels('quiet');
-    const movingUIPreset = movingUIPresets.find(x => x.name == name);
+    const selectionToken = ++movingUIPresetSelectionToken;
+    let movingUIPresetIndex = movingUIPresets.findIndex(x => x.name == name);
+    let movingUIPreset = movingUIPresetIndex !== -1 ? movingUIPresets[movingUIPresetIndex] : null;
 
     if (!movingUIPreset) {
+        return;
+    }
+
+    if (isSummaryResourceEntry(movingUIPreset)) {
+        try {
+            const hydrated = await readNamedDocument('movingUI', movingUIPreset.name);
+            if (selectionToken !== movingUIPresetSelectionToken) {
+                return;
+            }
+            if (!hydrated) {
+                return;
+            }
+            movingUIPresetIndex = movingUIPresets.findIndex(x => x.name == movingUIPreset.name);
+            if (movingUIPresetIndex !== -1) {
+                movingUIPresets[movingUIPresetIndex] = hydrated;
+            }
+            movingUIPreset = hydrated;
+        } catch (error) {
+            console.error(`Failed to load MovingUI preset "${name}"`, error);
+            toastr.error(t`Failed to load preset.`);
+            return;
+        }
+    }
+
+    await resetMovablePanels('quiet');
+    if (selectionToken !== movingUIPresetSelectionToken) {
         return;
     }
 
@@ -2569,6 +2443,7 @@ export function applyPowerUserSettings() {
     switchTokenCount();
     switchMessageActions();
     switchSwipeNumAllMessages();
+    switchExpandComposerOnLongDraft();
 }
 
 export function applyStylePins() {
@@ -2931,6 +2806,7 @@ export async function loadPowerUserSettings(settings, data) {
     $(`#character_sort_order option[data-order="${power_user.sort_order}"][data-field="${power_user.sort_field}"]`).prop('selected', true);
     switchReducedMotion();
     switchCompactInputArea();
+    switchExpandComposerOnLongDraft();
     reloadMarkdownProcessor();
     await loadInstructMode(data);
     await loadContextSettings();
@@ -3168,12 +3044,37 @@ async function loadContextSettings() {
         $('#context_presets').append(option);
     });
 
-    $('#context_presets').on('change', function () {
+    $('#context_presets').on('change', async function () {
+        const selectionToken = ++contextPresetSelectionToken;
         const name = String($(this).find(':selected').text());
-        const preset = context_presets.find(x => x.name === name);
+        let preset = context_presets.find(x => x.name === name);
 
         if (!preset) {
             return;
+        }
+
+        if (isSummaryResourceEntry(preset)) {
+            try {
+                const fetched = await readPresetDocument('context', name);
+                if (selectionToken !== contextPresetSelectionToken) {
+                    return;
+                }
+                if (!fetched || typeof fetched !== 'object' || Array.isArray(fetched)) {
+                    throw new Error(`Context template "${name}" payload is not a JSON object`);
+                }
+                const stamped = typeof fetched.name === 'string' && fetched.name
+                    ? fetched
+                    : { ...fetched, name };
+                const idx = context_presets.findIndex(x => x.name === name);
+                if (idx !== -1) {
+                    context_presets[idx] = stamped;
+                }
+                preset = stamped;
+            } catch (error) {
+                console.error(`Failed to load context template "${name}"`, error);
+                toastr.error(t`Failed to load template.`);
+                return;
+            }
         }
 
         // Migrate story string to add missing fields
@@ -3599,18 +3500,35 @@ async function deleteTheme() {
 
     themeManager.removeDeletedTheme(themeName);
     const remainingNames = themeManager.listThemeNames();
-    power_user.theme = remainingNames[0] || '';
+    const nextThemeName = remainingNames[0] || '';
+    power_user.theme = nextThemeName;
     renderThemeSelectOptions(power_user.theme);
-    saveSettingsDebounced();
+    let fallbackApplied = false;
+    let fallbackError = null;
     if (power_user.theme) {
-        await applyTheme(power_user.theme);
-    } else {
+        try {
+            fallbackApplied = await applyTheme(power_user.theme);
+        } catch (err) {
+            fallbackError = err;
+            console.error('Failed to apply fallback theme after deletion:', err);
+        }
+    }
+    if (!fallbackApplied && (!power_user.theme || !themeManager.getActiveTheme())) {
+        if (!fallbackError) {
+            power_user.theme = '';
+            renderThemeSelectOptions('');
+        }
         await themeManager.mountBuiltinStylesheet('');
         applyCustomCSS();
         syncThemePalettes('', null);
         syncThemeChromeColors();
     }
-    toastr.success(t`Theme deleted.`);
+    saveSettingsDebounced();
+    if (fallbackError) {
+        toastr.error(String(fallbackError?.message || fallbackError), t`Failed to apply theme.`);
+    } else {
+        toastr.success(t`Theme deleted.`);
+    }
 }
 
 /**
@@ -3652,8 +3570,10 @@ async function deriveTheme({ sourceName = power_user.theme, promptForName = true
     await persistThemeDocToServer(targetName, standaloneTheme);
     power_user.theme = targetName;
     renderThemeSelectOptions(targetName);
-    await applyTheme(targetName);
-    saveSettingsDebounced();
+    const applied = await applyTheme(targetName);
+    if (applied) {
+        saveSettingsDebounced();
+    }
 
     if (focusCustomCss) {
         const $textarea = $('#customCSS');
@@ -3740,7 +3660,7 @@ async function importTheme(file) {
  * @param {object|undefined} theme Theme object. If undefined, the current theme will be saved.
  * @returns {Promise<object|null>} A promise that resolves when the theme is saved.
  */
-async function saveTheme(name = undefined, theme = undefined) {
+async function saveTheme(name = undefined, theme = undefined, { saveSettings = true } = {}) {
     if (typeof name !== 'string') {
         return await deriveTheme({ promptForName: true, suffix: 'Copy' });
     }
@@ -3759,7 +3679,9 @@ async function saveTheme(name = undefined, theme = undefined) {
     const saved = await persistThemeDocToServer(name, theme);
     power_user.theme = name;
     renderThemeSelectOptions(name);
-    saveSettingsDebounced();
+    if (saveSettings) {
+        saveSettingsDebounced();
+    }
 
     return saved;
 }
@@ -3995,39 +3917,15 @@ function findTagIdByName(name) {
 }
 
 export async function doRandomChat(_, tagName) {
-    /**
-     * Gets the ID of a random character.
-     * @returns {string} The order index of the randomly selected character.
-     */
-    function getRandomCharacterId() {
-        if (!tagName) {
-            return Math.floor(Math.random() * characters.length).toString();
-        }
-
-        const tagId = findTagIdByName(tagName);
-        const taggedCharacters = Object.entries(tag_map)
-            .filter(x => x[1].includes(tagId)) // Get only records that include the tag
-            .map(x => x[0]) // Map the character avatar
-            .filter(x => characters.find(y => y.avatar === x)); // Filter out characters that don't exist
-        const randomCharacter = taggedCharacters[Math.floor(Math.random() * taggedCharacters.length)];
-        const randomIndex = characters.findIndex(x => x.avatar === randomCharacter);
-        if (randomIndex === -1) {
-            return;
-        }
-        return randomIndex.toString();
-    }
-
-    const characterId = getRandomCharacterId();
-    if (!characterId || characters[characterId] === undefined) {
-        toastr.error('No characters found');
-        return;
-    }
-    if (!await selectCharacterById(characterId)) {
-        return '';
-    }
-    setActiveCharacter(characters[characterId]?.avatar);
-    setActiveGroup(null);
-    return characters[characterId]?.name;
+    return await selectRandomCharacter({
+        tagName,
+        characters,
+        tagMap: tag_map,
+        findTagIdByName,
+        selectCharacterById,
+        setActiveCharacter,
+        setActiveGroup,
+    });
 }
 
 /**
@@ -4185,16 +4083,65 @@ async function setAvgBG(args) {
     // Generate a full theme palette from the dominant color
     const palette = generateThemePalette(dominantRgb);
 
-    // Create theme object from current settings, then override colors
-    const theme = getThemeObject(themeName);
-    Object.assign(theme, palette);
+    // Create an independent theme snapshot from current settings (preserving
+    // built-in stylesheets such as Lens), then override extracted palette colors.
+    const activeName = power_user.theme;
+    const sourceTheme = activeName ? await themeManager.ensureThemeLoaded(activeName) : null;
+    const baseFields = getThemeObject(themeName);
+    Object.assign(baseFields, palette);
+    const theme = await themeManager.buildIndependentThemeSnapshot({
+        name: themeName,
+        baseFields,
+        sourceTheme,
+    });
 
     // Save as a new theme
-    await saveTheme(themeName, theme);
-    await applyTheme(themeName);
-
-    toastr.success(`Theme "${themeName}" generated and applied.`);
+    const saved = await saveTheme(themeName, theme, { saveSettings: false });
+    if (!saved) {
+        return '';
+    }
+    power_user.theme = themeName;
+    renderThemeSelectOptions(themeName);
+    const applied = await applyTheme(themeName);
+    if (applied) {
+        saveSettingsDebounced();
+        toastr.success(`Theme "${themeName}" generated and applied.`);
+    }
     return '';
+}
+
+async function switchThemeWithRollback(themeName, { updateSelect = false } = {}) {
+    const committedTheme = themeManager.getActiveTheme()?.name || power_user.theme;
+    power_user.theme = themeName;
+    const applyPromise = applyTheme(themeName);
+    const mySeq = applyThemeSeq;
+    try {
+        const applied = await applyPromise;
+        if (mySeq !== applyThemeSeq) {
+            return false;
+        }
+        if (applied) {
+            power_user.theme = themeName;
+            if (updateSelect || $('#themes').val() !== themeName) {
+                $('#themes').val(themeName);
+            }
+            saveSettingsDebounced();
+            return true;
+        }
+        const rollbackTheme = themeManager.getActiveTheme()?.name || committedTheme;
+        power_user.theme = rollbackTheme;
+        $('#themes').val(rollbackTheme);
+        return false;
+    } catch (err) {
+        console.error('Failed to apply theme:', err);
+        toastr.error(String(err?.message || err), t`Failed to apply theme.`);
+        if (mySeq === applyThemeSeq) {
+            const rollbackTheme = themeManager.getActiveTheme()?.name || committedTheme;
+            power_user.theme = rollbackTheme;
+            $('#themes').val(rollbackTheme);
+        }
+        return false;
+    }
 }
 
 async function setThemeCallback(_, themeName) {
@@ -4217,13 +4164,10 @@ async function setThemeCallback(_, themeName) {
 
     if (!theme) {
         toastr.warning(`Could not find theme with name: ${themeName}`);
-        return;
+        return '';
     }
 
-    power_user.theme = theme.name;
-    await applyTheme(theme.name);
-    $('#themes').val(theme.name);
-    saveSettingsDebounced();
+    await switchThemeWithRollback(theme.name, { updateSelect: true });
     return '';
 }
 
@@ -4374,6 +4318,7 @@ jQuery(() => {
     initThemePalettes({
         translate,
         onPaletteChange: () => {
+            refreshComposerDraftLayout();
             syncThemeChromeColors();
         },
     });
@@ -4621,7 +4566,10 @@ jQuery(() => {
     });
 
     $('#ui_preset_derive_button').on('click', () => {
-        void deriveTheme({ promptForName: false, focusCustomCss: true, suffix: 'Custom' });
+        void deriveTheme({ promptForName: false, focusCustomCss: true, suffix: 'Custom' }).catch((err) => {
+            console.error('Failed to derive theme:', err);
+            toastr.error(String(err?.message || err), t`Failed to apply theme.`);
+        });
     });
 
     window.addEventListener('pagehide', () => {
@@ -4787,22 +4735,35 @@ jQuery(() => {
 
     $('#themes').on('change', async function () {
         const themeSelected = String($(this).find(':selected').val());
-        power_user.theme = themeSelected;
-        await applyTheme(themeSelected);
-        saveSettingsDebounced();
+        await switchThemeWithRollback(themeSelected);
     });
 
     $('#movingUIPresets').on('change', async function () {
         console.log('saw MUI preset change');
         const movingUIPresetSelected = String($(this).find(':selected').val());
         power_user.movingUIPreset = movingUIPresetSelected;
-        applyMovingUIPreset(movingUIPresetSelected);
+        await applyMovingUIPreset(movingUIPresetSelected);
         saveSettingsDebounced();
     });
 
-    $('#ui-preset-save-button').on('click', () => void deriveTheme({ promptForName: true, suffix: 'Copy' }));
-    $('#ui-preset-update-button').on('click', () => void updateTheme());
-    $('#ui-preset-delete-button').on('click', () => void deleteTheme());
+    $('#ui-preset-save-button').on('click', () => {
+        void deriveTheme({ promptForName: true, suffix: 'Copy' }).catch((err) => {
+            console.error('Failed to derive theme:', err);
+            toastr.error(String(err?.message || err), t`Failed to apply theme.`);
+        });
+    });
+    $('#ui-preset-update-button').on('click', () => {
+        void updateTheme().catch((err) => {
+            console.error('Failed to update theme:', err);
+            toastr.error(String(err?.message || err), t`Theme could not be saved`);
+        });
+    });
+    $('#ui-preset-delete-button').on('click', () => {
+        void deleteTheme().catch((err) => {
+            console.error('Failed to delete theme:', err);
+            toastr.error(String(err?.message || err), t`Failed to delete theme. Check the console for more information.`);
+        });
+    });
     $('#movingui-preset-save-button').on('click', saveMovingUI);
 
     $('#never_resize_avatars').on('input', function () {
@@ -5017,7 +4978,7 @@ jQuery(() => {
     $('#reload_chat').on('click', async function () {
         const currentChatId = getCurrentChatId();
         if (currentChatId !== undefined && currentChatId !== null) {
-            await saveSettings();
+            if (!(await saveSettings()).ok) return;
             await saveChatConditional();
             await reloadCurrentChat();
         }
@@ -5129,6 +5090,12 @@ jQuery(() => {
         if (document.body.classList.contains('luker-immersive-mode')) {
             document.body.classList.toggle('luker-immersive-keep-top-bar', value);
         }
+        saveSettingsDebounced();
+    });
+
+    $('#expand_composer_on_long_draft').on('input', function () {
+        power_user.expand_composer_on_long_draft = !!$(this).prop('checked');
+        switchExpandComposerOnLongDraft();
         saveSettingsDebounced();
     });
 

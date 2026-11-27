@@ -221,3 +221,8 @@ test('the upload globs cover every file the build emits', () => {
         expect(patterns.some(pattern => globToRegExp(pattern).test(`${DIST}/${name}`))).toBe(true);
     }
 });
+
+test('the release workflow never couples build jobs to tests/', () => {
+    const workflow = readWorkflow();
+    expect(runSteps(workflow).map(step => step.run).join('\n')).not.toMatch(/tests\//);
+});

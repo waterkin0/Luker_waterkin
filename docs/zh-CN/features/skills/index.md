@@ -94,6 +94,15 @@ runtime.catalog -> agent.tools
 
 Director 的默认配置已经为不同 Agent 绑定好各自的 Skill。其他模式默认让 Agent 看到全部已安装 Skill，可以在**工作台 → 编排**里收紧。
 
+## 写入入口
+
+面向用户的写入入口：
+
+- **工作台 → 编排 → 准备阶段中的 Skill 管理** —— 安装、编辑、改名、迁移作用域与删除。
+- **内嵌 Skill 编辑器** —— 浏览文件树并以 Markdown 编辑器修改 `SKILL.md` 与子文件。
+- **导入 / 导出** —— 导出预设或角色卡时附带对应 Skill，导入时安装附带的 Skill。详见 [Skill 管理](/zh-CN/features/skills/management)。
+- **工作台 AI 迭代** —— 让工作台 AI 将写作规则抽取为 Skill 时，自动创建 Skill 并同步更新该 agent 的系统提示词。
+
 ## 出厂 Skill
 
 Luker 自带一组用于角色扮演的 Skill，覆盖反八股、角色口吻、输出纪律、事件摘要等规则。首次启动时它们会安装到全局作用域；之后可以在 Skill 管理面板浏览、导入或覆盖。

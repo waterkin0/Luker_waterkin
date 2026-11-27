@@ -44,17 +44,23 @@ export function mergeReasoningDetails(accumulated, incoming) {
  * semantics, backfills a positional `index` for entries the provider left
  * without one, and routes tool-attached encrypted payloads into
  * `state.toolSignatures`.
- * @param {{ reasoningDetails: object[], toolSignatures: Record<string, string> }} state
+ * @param {{ reasoningDetails?: object[], toolSignatures?: Record<string, string> }} state
  * @param {object[]|null|undefined} incoming
  */
 export function pushReasoningDetails(state, incoming) {
-    if (!state || !Array.isArray(state.reasoningDetails) || !Array.isArray(incoming)) return;
+    if (!state || !Array.isArray(incoming) || incoming.length === 0) return;
+    if (!Array.isArray(state.reasoningDetails)) {
+        state.reasoningDetails = [];
+    }
     for (const detail of incoming) {
         if (!detail || typeof detail !== 'object') continue;
 
         const isEncrypted = detail.type === 'reasoning.encrypted' && typeof detail.data === 'string' && detail.data.length > 0;
         const isToolLikeId = typeof detail.id === 'string' && /^(tool_|call_)/.test(detail.id);
         if (isEncrypted && isToolLikeId) {
+            if (!state.toolSignatures || typeof state.toolSignatures !== 'object') {
+                state.toolSignatures = {};
+            }
             state.toolSignatures[detail.id] = detail.data;
         }
 

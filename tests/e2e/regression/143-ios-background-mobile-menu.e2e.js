@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { test, expect } from '@playwright/test';
-import { startServer, tearDownServer } from '../_lib/server.js';
+import { test, expect } from '../../harness/playwright.js';
+import { startServer } from '../../harness/server.js';
 import { markOnboarded } from '../_lib/fixtures.js';
 
 test.use({ browserName: 'webkit', viewport: { width: 393, height: 852 }, isMobile: true, hasTouch: true });
@@ -14,13 +14,10 @@ const SAMPLE_PNG = Buffer.from(
 
 let server;
 
-test.beforeAll(async () => {
-    server = await startServer({ batchKey: 'regression', scenarioId: 'ios-background-mobile-menu' });
+test.beforeAll(async ({ workerResources }, testInfo) => {
+    const scope = await workerResources.scenario(testInfo.file);
+    server = await startServer({ scope, batchKey: 'regression', scenarioId: 'ios-background-mobile-menu' });
     markOnboarded({ dataRoot: server.dataRoot });
-});
-
-test.afterAll(async () => {
-    await tearDownServer(server);
 });
 
 async function openBackgroundsDrawer(page) {
@@ -109,7 +106,7 @@ test('WebKit mobile background menu stays visible without hover and folder menus
     await firstToggle.focus();
     await page.keyboard.press('Enter');
     await expect(firstCard).toHaveClass(/mobile-menu-open/);
-    await firstToggle.evaluate((el) => el.blur());
+    await firstToggle.blur();
     const states = await firstCard.evaluate((el) => ({
         hover: el.matches(':hover'),
         focusWithin: el.matches(':focus-within'),

@@ -2,7 +2,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runMigrations } from './schema-runner.js';
 
-export const CURRENT_SCHEMA_VERSION = 2;
+export const CURRENT_SCHEMA_VERSION = 3;
 
 // Postgres 16 schema mirroring sqlite-schema.js / mysql-schema.js. Key dialect
 // choices:
@@ -76,6 +76,11 @@ export async function initSchema(pool) {
             return r.rows.length === 0 ? 0 : Number(r.rows[0].value);
         },
         writeVersion: async (n) => {
+            if (n === 3) {
+                await pool.query('SELECT revision FROM worlds LIMIT 0');
+                await pool.query('SELECT message_storage, message_bytes FROM chats LIMIT 0');
+                await pool.query('SELECT position, doc, doc_bytes, gen_hash FROM chat_messages LIMIT 0');
+            }
             await pool.query(
                 `INSERT INTO _storage_meta ("key", value) VALUES ('schema_version', $1)
                  ON CONFLICT ("key") DO UPDATE SET value = EXCLUDED.value`,

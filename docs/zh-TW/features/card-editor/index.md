@@ -31,10 +31,11 @@
 - **迭代 AI 的提示詞預設** —— 編輯助手與 CardApp Studio 使用的提示詞預設；留空時跟隨工作台共用設定或目前預設。下拉選單下方的操作可匯入內建的 `plugin-only` 示例，或開啟預設工作台從現有預設派生
 - **迭代 AI 的 API 預設** —— 編輯助手與 CardApp Studio 使用的 API 連線設定
 - **工具呼叫重試次數** —— AI 傳回無效工具呼叫時的重試次數
+- **自訂系統提示詞（進階）** —— 分別改寫「編輯器迭代提示詞」與「CardApp Studio 提示詞」
 
 ## 修改歷史
 
-在工作台套用的卡片與世界書改動可在**工作台 → 改動記錄**中依目標篩選並逐條復原，擴充功能面板內的**歷史**區域同樣保留操作記錄。CardApp Studio 下的程式碼版本歷史見 [CardApp Studio](/zh-TW/features/card-editor/studio#version-history-git)。
+在工作台套用的卡片與世界書改動可在**工作台 → 改動記錄**中依目標篩選並逐條復原。CardApp Studio 下的程式碼版本歷史見 [CardApp Studio](/zh-TW/features/card-editor/studio#version-history-git)。
 
 ## 相關頁面
 

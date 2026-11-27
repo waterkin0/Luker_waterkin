@@ -5,8 +5,8 @@
 //
 // Layout (v2):
 //   - Index (`workbench_sessions`): lightweight metadata only (id, kind, ws,
-//     scope, scopeName, title, createdAt, updatedAt, pendingCount, etc.) plus
-//     `legacyImported`. Listing sessions reads only this compact index.
+//     scope, scopeName, title, createdAt, updatedAt, pendingCount, etc.).
+//     Listing sessions reads only this compact index.
 //   - Body (`workbench_session_<id>`): full conversation record preserving
 //     complete turns, messages, reasoning, tool arguments, and results with
 //     zero truncation or eviction caps. Loaded lazily on `get(id)`.
@@ -17,6 +17,38 @@
 
 import { i18n } from '../i18n.js';
 import { SourceError } from './errors.js';
+import {
+    buildAttachmentSummaryLabel,
+    collectAttachmentPathsFromRecords,
+} from '../../lib/multimodal-messages.js';
+import {
+    deleteChatAttachments,
+    isAiAttachmentPath,
+} from '../../lib/chat-attachments-store.js';
+
+function collectSessionAttachmentPaths(body) {
+    if (!body || typeof body !== 'object') return [];
+    return collectAttachmentPathsFromRecords(
+        [
+            ...(Array.isArray(body.turns) ? body.turns : []),
+            ...(Array.isArray(body.messages) ? body.messages : []),
+        ],
+        { filter: isAiAttachmentPath },
+    );
+}
+
+async function cleanupSessionAttachments(ctx, paths) {
+    if (!Array.isArray(paths) || paths.length === 0) return;
+    if (typeof globalThis.fetch !== 'function') return;
+    try {
+        const cleanup = await deleteChatAttachments(ctx, paths);
+        if (Array.isArray(cleanup?.failed) && cleanup.failed.length > 0) {
+            console.error('[workbench/sessions] Partial failure cleaning up session attachments:', cleanup.failed);
+        }
+    } catch (err) {
+        console.error('[workbench/sessions] Failed to clean up session attachments:', err);
+    }
+}
 
 export const SESSIONS_NAMESPACE = 'workbench_sessions';
 export const SESSIONS_INDEX_VERSION = 2;
@@ -101,8 +133,6 @@ export function toSessionSummary(session) {
     if (session?.scopeName !== undefined && session.scopeName !== '') entry.scopeName = session.scopeName;
     if (session?.targetId !== undefined && session.targetId !== '') entry.targetId = session.targetId;
     if (session?.forkedFrom !== undefined && session.forkedFrom !== '') entry.forkedFrom = session.forkedFrom;
-    if (session?.legacyId !== undefined && session.legacyId !== '') entry.legacyId = session.legacyId;
-    if (session?.importedFromLegacy) entry.importedFromLegacy = true;
     return entry;
 }
 
@@ -120,9 +150,12 @@ function resolveAdapter(ctx, scopeOpts = {}) {
             key: 'global',
             read: (ns = SESSIONS_NAMESPACE) => ctx.getGlobalState(ns),
             update: (ns, updater) => ctx.updateGlobalState(ns, updater),
-            del: (ns) => (typeof ctx.deleteGlobalState === 'function'
-                ? ctx.deleteGlobalState(ns)
-                : Promise.resolve({ ok: true })),
+            del: (ns) => {
+                if (typeof ctx.deleteGlobalState !== 'function') {
+                    throw new SourceError('unsupported', 'Global state delete API is unavailable');
+                }
+                return ctx.deleteGlobalState(ns);
+            },
         };
     }
 
@@ -138,9 +171,12 @@ function resolveAdapter(ctx, scopeOpts = {}) {
             key: `character:${avatar}`,
             read: (ns = SESSIONS_NAMESPACE) => ctx.getCharacterState(avatar, ns),
             update: (ns, updater) => ctx.updateCharacterState(avatar, ns, updater),
-            del: (ns) => (typeof ctx.deleteCharacterState === 'function'
-                ? ctx.deleteCharacterState(avatar, ns)
-                : Promise.resolve({ ok: true })),
+            del: (ns) => {
+                if (typeof ctx.deleteCharacterState !== 'function') {
+                    throw new SourceError('unsupported', 'Character state delete API is unavailable');
+                }
+                return ctx.deleteCharacterState(avatar, ns);
+            },
         };
     }
 
@@ -155,9 +191,12 @@ function resolveAdapter(ctx, scopeOpts = {}) {
             key: `preset:${JSON.stringify(target || collection)}`,
             read: (ns = SESSIONS_NAMESPACE) => ctx.presets.state.get(ns, stateOpts),
             update: (ns, updater) => ctx.presets.state.update(ns, updater, stateOpts),
-            del: (ns) => (typeof ctx.presets?.state?.delete === 'function'
-                ? ctx.presets.state.delete(ns, stateOpts)
-                : Promise.resolve({ ok: true })),
+            del: (ns) => {
+                if (typeof ctx.presets?.state?.delete !== 'function') {
+                    throw new SourceError('unsupported', 'Preset state delete API is unavailable');
+                }
+                return ctx.presets.state.delete(ns, stateOpts);
+            },
         };
     }
 
@@ -171,9 +210,12 @@ function resolveAdapter(ctx, scopeOpts = {}) {
             key: `chat:${target ? JSON.stringify(target) : String(ctx.getCurrentChatId?.() || 'active')}`,
             read: (ns = SESSIONS_NAMESPACE) => ctx.getChatState(ns, stateOpts),
             update: (ns, updater) => ctx.updateChatState(ns, updater, stateOpts),
-            del: (ns) => (typeof ctx.deleteChatState === 'function'
-                ? ctx.deleteChatState(ns, stateOpts)
-                : Promise.resolve({ ok: true })),
+            del: (ns) => {
+                if (typeof ctx.deleteChatState !== 'function') {
+                    throw new SourceError('unsupported', 'Chat state delete API is unavailable');
+                }
+                return ctx.deleteChatState(ns, stateOpts);
+            },
         };
     }
 
@@ -259,28 +301,16 @@ export function createSessionStore(ctxOrProvider = null) {
         return state;
     }
 
-    async function listWithMeta(kind = null, scopeOpts = {}) {
-        const adapter = resolveAdapter(getCtx(), scopeOpts);
-        const state = await readIndexState(adapter);
-        const all = normalizeSessions(state);
-        rememberScopes(scopeOpts, all);
-        const sessions = all
-            .filter(s => !kind || s.kind === kind)
-            .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0))
-            .map(s => (isInlineSession(s) ? toSessionSummary(s) : clone(s)));
-        return {
-            sessions,
-            legacyImported: isPlainObject(state.legacyImported) ? clone(state.legacyImported) : {},
-            state: clone(state),
-        };
-    }
-
     return {
-        listWithMeta,
-
         async list(kind = null, scopeOpts = {}) {
-            const { sessions } = await listWithMeta(kind, scopeOpts);
-            return sessions;
+            const adapter = resolveAdapter(getCtx(), scopeOpts);
+            const state = await readIndexState(adapter);
+            const all = normalizeSessions(state);
+            rememberScopes(scopeOpts, all);
+            return all
+                .filter(s => !kind || s.kind === kind)
+                .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0))
+                .map(s => (isInlineSession(s) ? toSessionSummary(s) : clone(s)));
         },
 
         async get(id, scopeOpts = null) {
@@ -305,7 +335,7 @@ export function createSessionStore(ctxOrProvider = null) {
                 try {
                     await migrateInlineSessions(adapter, idxRes.state);
                 } catch (err) {
-                    console.warn('[workbench/sessions] lazy v1->v2 split deferred:', err);
+                    console.error('[workbench/sessions] lazy v1->v2 split failed:', err);
                 }
                 return clone(found);
             }
@@ -342,7 +372,11 @@ export function createSessionStore(ctxOrProvider = null) {
                 assertOk(idxRes, 'create');
                 rememberScopes(scopeOpts, normalizeSessions(idxRes.state));
             } catch (err) {
-                await adapter.del(bodyNs).catch(() => {});
+                try {
+                    await adapter.del(bodyNs);
+                } catch (delErr) {
+                    console.error('[workbench/sessions] failed to remove orphaned session body:', delErr);
+                }
                 throw err;
             }
             idToScope.set(session.id, clone(scopeOpts));
@@ -353,33 +387,46 @@ export function createSessionStore(ctxOrProvider = null) {
             const effectiveScope = scopeOpts || idToScope.get(id) || { scope: 'global' };
             const adapter = resolveAdapter(getCtx(), effectiveScope);
             const bodyNs = sessionBodyNamespace(id);
+            const patchCopy = clone(patch);
+            const isValidBody = (state) => isPlainObject(state) && (state.id === id || Array.isArray(state.turns));
 
-            let currentBody = null;
-            const bodyRes = await adapter.read(bodyNs);
-            assertOk(bodyRes, 'read');
-            if (isPlainObject(bodyRes.state) && (bodyRes.state.id === id || Array.isArray(bodyRes.state.turns))) {
-                currentBody = bodyRes.state;
-            } else {
+            const mergePatch = (baseBody) => {
+                const next = {
+                    ...clone(baseBody),
+                    ...clone(patchCopy),
+                    updatedAt: Date.now(),
+                };
+                next.pendingCount = computePendingCount(next);
+                return next;
+            };
+
+            let updatedSession = null;
+            const writeBodyRes = await adapter.update(bodyNs, (existing) => {
+                updatedSession = null;
+                if (!isValidBody(existing)) return null;
+                updatedSession = mergePatch(existing);
+                return updatedSession;
+            });
+            assertOk(writeBodyRes, 'update');
+
+            if (!updatedSession) {
+                // Fallback for unmigrated v1 inline sessions before list() has run.
                 const idxRead = await adapter.read(SESSIONS_NAMESPACE);
                 assertOk(idxRead, 'read');
                 const inlineHit = normalizeSessions(idxRead.state).find(s => s?.id === id && isInlineSession(s));
-                if (inlineHit) currentBody = inlineHit;
+                if (!inlineHit) return null;
+
+                const inlineBodyRes = await adapter.update(bodyNs, (existing) => {
+                    updatedSession = mergePatch(isValidBody(existing) ? existing : inlineHit);
+                    return updatedSession;
+                });
+                assertOk(inlineBodyRes, 'update');
             }
-            if (!currentBody) return null;
 
-            const updatedSession = {
-                ...clone(currentBody),
-                ...clone(patch),
-                updatedAt: Date.now(),
-            };
-            updatedSession.pendingCount = computePendingCount(updatedSession);
             const summary = toSessionSummary(updatedSession);
-
             let foundInIndex = false;
-            const writeBodyRes = await adapter.update(bodyNs, () => updatedSession);
-            assertOk(writeBodyRes, 'update');
-
             const idxRes = await adapter.update(SESSIONS_NAMESPACE, (current) => {
+                foundInIndex = false;
                 const base = isPlainObject(current) ? current : {};
                 const list = normalizeSessions(base);
                 const idx = list.findIndex(s => s?.id === id);
@@ -396,7 +443,11 @@ export function createSessionStore(ctxOrProvider = null) {
             assertOk(idxRes, 'update');
             if (!foundInIndex) {
                 // Session was deleted concurrently; remove orphaned body instead of resurrecting it.
-                await adapter.del(bodyNs).catch(() => {});
+                try {
+                    await adapter.del(bodyNs);
+                } catch (delErr) {
+                    console.error('[workbench/sessions] failed to remove orphaned session body:', delErr);
+                }
                 idToScope.delete(id);
                 return null;
             }
@@ -407,7 +458,19 @@ export function createSessionStore(ctxOrProvider = null) {
 
         async remove(id, scopeOpts = null) {
             const effectiveScope = scopeOpts || idToScope.get(id) || { scope: 'global' };
-            const adapter = resolveAdapter(getCtx(), effectiveScope);
+            const ctx = getCtx();
+            const adapter = resolveAdapter(ctx, effectiveScope);
+            const bodyNs = sessionBodyNamespace(id);
+            let attachmentPaths = [];
+            try {
+                const bodyRes = await adapter.read(bodyNs);
+                if (bodyRes?.ok && isPlainObject(bodyRes.state)) {
+                    attachmentPaths = collectSessionAttachmentPaths(bodyRes.state);
+                }
+            } catch (readErr) {
+                console.error(`[workbench/sessions] failed to read session body "${id}" before attachment cleanup:`, readErr);
+            }
+
             const res = await adapter.update(SESSIONS_NAMESPACE, (current) => {
                 const base = isPlainObject(current) ? current : {};
                 const list = normalizeSessions(base);
@@ -419,31 +482,35 @@ export function createSessionStore(ctxOrProvider = null) {
             if (res.state) {
                 rememberScopes(effectiveScope, normalizeSessions(res.state));
             }
-            const delRes = await adapter.del(sessionBodyNamespace(id));
+            const delRes = await adapter.del(bodyNs);
             assertOk(delRes, 'remove');
             idToScope.delete(id);
+            await cleanupSessionAttachments(ctx, attachmentPaths);
         },
 
         async removeMany(ids, scopeOpts = {}) {
             const uniqueIds = [...new Set((Array.isArray(ids) ? ids : []).map(id => String(id || '').trim()).filter(Boolean))];
             if (!uniqueIds.length) return { removed: [] };
 
-            const adapter = resolveAdapter(getCtx(), scopeOpts);
+            const ctx = getCtx();
+            const adapter = resolveAdapter(ctx, scopeOpts);
             const targetSet = new Set(uniqueIds);
-            const removedIds = [];
+            let removedIds = [];
 
             const res = await adapter.update(SESSIONS_NAMESPACE, (current) => {
                 const base = isPlainObject(current) ? current : {};
                 const list = normalizeSessions(base);
                 const nextList = [];
+                const attemptRemoved = [];
                 for (const item of list) {
                     if (item?.id && targetSet.has(item.id)) {
-                        removedIds.push(item.id);
+                        attemptRemoved.push(item.id);
                     } else {
                         nextList.push(item);
                     }
                 }
-                if (!removedIds.length) return null;
+                removedIds = attemptRemoved;
+                if (!attemptRemoved.length) return null;
                 return { ...base, sessions: nextList };
             });
             assertOk(res, 'remove');
@@ -452,10 +519,26 @@ export function createSessionStore(ctxOrProvider = null) {
             }
 
             const toDelete = removedIds.length ? removedIds : uniqueIds;
-            for (const id of toDelete) {
-                const delRes = await adapter.del(sessionBodyNamespace(id));
-                assertOk(delRes, 'remove');
-                idToScope.delete(id);
+            const deletedAttachmentPaths = new Set();
+            try {
+                for (const id of toDelete) {
+                    const bodyNs = sessionBodyNamespace(id);
+                    let pathsForBody = [];
+                    try {
+                        const bodyRes = await adapter.read(bodyNs);
+                        if (bodyRes?.ok && isPlainObject(bodyRes.state)) {
+                            pathsForBody = collectSessionAttachmentPaths(bodyRes.state);
+                        }
+                    } catch (readErr) {
+                        console.error(`[workbench/sessions] failed to read session body "${id}" before attachment cleanup:`, readErr);
+                    }
+                    const delRes = await adapter.del(bodyNs);
+                    assertOk(delRes, 'remove');
+                    idToScope.delete(id);
+                    for (const p of pathsForBody) deletedAttachmentPaths.add(p);
+                }
+            } finally {
+                await cleanupSessionAttachments(ctx, [...deletedAttachmentPaths]);
             }
             return { removed: removedIds };
         },
@@ -474,8 +557,9 @@ export function groupSessions(list, now = Date.now()) {
     ].filter(Boolean);
 }
 
-/** Session title from the first question. */
-export function titleFrom(text) {
-    const one = String(text || '').replace(/\s+/g, ' ').trim();
+/** Session title from the first question (or image placeholder when text is empty). */
+export function titleFrom(text, attachments = []) {
+    const raw = buildAttachmentSummaryLabel(text, attachments, i18n('[Image]'));
+    const one = String(raw || '').replace(/\s+/g, ' ').trim();
     return one.length > 28 ? `${one.slice(0, 27)}…` : one || i18n('New conversation');
 }

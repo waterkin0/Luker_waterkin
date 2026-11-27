@@ -80,7 +80,7 @@ describe.each(CONTRACT_HARNESSES)('snapshotUser engine dump on $name', ({ make }
             const meta = JSON.parse(fs.readFileSync(path.join(backupPath, '_engine_meta.json'), 'utf8'));
             expect(meta.engineKind).toBe(h.kind);
             expect(meta.handle).toBe(h.handle);
-            expect(meta.schemaVersion).toBe(2);
+            expect(meta.schemaVersion).toBe(3);
             expect(typeof meta.createdAt).toBe('string');
         }
     });
@@ -168,6 +168,8 @@ describe.each(CONTRACT_HARNESSES)('snapshotUser engine dump on $name', ({ make }
         const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
         meta.engineKind = meta.engineKind === 'sqlite' ? 'mysql' : 'sqlite';
         fs.writeFileSync(metaPath, JSON.stringify(meta));
+        const liveFile = path.join(h.dirs.root, 'after-snapshot.txt');
+        fs.writeFileSync(liveFile, 'live data');
 
         await expect(restoreFromSnapshot({
             handle: h.handle,
@@ -175,5 +177,6 @@ describe.each(CONTRACT_HARNESSES)('snapshotUser engine dump on $name', ({ make }
             backupPath,
             engine: h.engine,
         })).rejects.toThrow(/engineKind mismatch/);
+        expect(fs.readFileSync(liveFile, 'utf8')).toBe('live data');
     });
 });

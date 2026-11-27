@@ -1,7 +1,6 @@
 import fs from 'node:fs';
-import { join } from 'node:path';
-import { test, expect } from '@playwright/test';
-import { SCRATCH_ROOT, startServer, tearDownServer } from '../_lib/server.js';
+import { test, expect } from '../../harness/playwright.js';
+import { startServer } from '../../harness/server.js';
 import { startMockLLM } from '../_lib/mockLLM.js';
 import { appendConnectionProfile, bootstrapCustomBackend, markOnboarded } from '../_lib/fixtures.js';
 import { awaitMainUI, closeExtensionsDrawer, openExtensionsDrawer, openInlineDrawer, selectCharacterByName, sendMessageAndAwaitReply } from '../_lib/page.js';
@@ -31,18 +30,16 @@ async function addGlobalRule(page, name, search, replacement, display) {
     await closeExtensionsDrawer(page);
 }
 
-test('updates one embedded card while retaining the other iframe and the floor', async ({ page }) => {
+test('updates one embedded card while retaining the other iframe and the floor', async ({ page, resources }) => {
     test.skip(!helperInstalled, 'Requires the installed and built JS-Slash-Runner extension');
     test.setTimeout(180_000);
     const mock = await startMockLLM({ scriptedReplies: [reply] });
-    let server;
     try {
-        const dataRoot = fs.mkdtempSync(join(SCRATCH_ROOT, 'render-'));
-        server = await startServer({
+        const server = await startServer({
+            scope: resources,
             batchKey: 'extensions',
             scenarioId: '137-incremental-render',
-            useExistingDataRoot: dataRoot,
-            extraConfig: { 'extensions.autoUpdate': false, 'extensions.models.autoDownload': false },
+            extraConfig: { extensions: { autoUpdate: false, models: { autoDownload: false } } },
         });
         markOnboarded({ dataRoot: server.dataRoot });
         bootstrapCustomBackend({ dataRoot: server.dataRoot, baseURL: mock.baseURL, stream: false });
@@ -104,7 +101,6 @@ test('updates one embedded card while retaining the other iframe and the floor',
         await floor.locator('.mes_translate').click();
         await expect(contract).toHaveCSS('color', 'rgb(255, 213, 79)');
     } finally {
-        if (server) await tearDownServer(server);
         await mock.stop();
     }
 });

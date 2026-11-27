@@ -6,14 +6,35 @@
 // 3. Multi-user mode with an unread critical announcement waits until the
 //    critical announcement popup is dismissed before showing the update modal.
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../harness/playwright.js';
 import path from 'node:path';
 import storage from 'node-persist';
 
-import { startServer, tearDownServer } from './_lib/server.js';
+import { startServer } from '../harness/server.js';
 import { markOnboarded } from './_lib/fixtures.js';
-import { awaitMainUI } from './_lib/page.js';
+import { awaitMainUI, closeAnyOpenTopSettingsDrawer, openTopDrawer } from './_lib/page.js';
+import { closeWorkbench, openWorkbench } from './_lib/ui-workbench.js';
 import { ANNOUNCEMENTS_STORAGE_KEY } from '../../src/announcements.js';
+
+async function configureZhCnAndLightThemeViaUi(page) {
+    // Select zh-cn via User Settings UI (the app writes localStorage and reloads).
+    await openTopDrawer(page, 'user-settings-button');
+    const reloaded = page.waitForEvent('load');
+    await page.locator('#ui_language_select').selectOption('zh-cn');
+    await reloaded;
+    await page.waitForFunction(() => document.getElementById('preloader') === null && !!window.Luker?.getContext);
+    await expect(page.locator('html')).toHaveAttribute('lang', 'zh-cn');
+    await closeAnyOpenTopSettingsDrawer(page);
+
+    // Toggle Workbench light theme via its titlebar theme button so the app persists workbench.prefs.v1.
+    const win = await openWorkbench(page, { via: 'wand' });
+    const wbLayer = page.locator('.wbench.lw-surface');
+    if ((await wbLayer.getAttribute('data-theme')) !== 'light') {
+        await win.locator('.wb-titlebar button.lw-ibtn').first().click();
+        await expect(wbLayer).toHaveAttribute('data-theme', 'light');
+    }
+    await closeWorkbench(page);
+}
 
 async function mutateUserStorage(dataRoot, mutator) {
     const store = storage.create({
@@ -25,8 +46,8 @@ async function mutateUserStorage(dataRoot, mutator) {
     await mutator(store);
 }
 
-test('fresh install stays silent; multi-version upgrade displays changelog, rewrites links, and persists ack', async ({ page }) => {
-    let server = await startServer({ batchKey: 'server', scenarioId: 'single-user-upgrade' });
+test('fresh install stays silent; multi-version upgrade displays changelog, rewrites links, and persists ack', async ({ page, resources }) => {
+    const server = await startServer({ scope: resources, batchKey: 'server', scenarioId: 'single-user-upgrade' });
     const { dataRoot } = server;
     markOnboarded({ dataRoot });
 
@@ -40,8 +61,11 @@ test('fresh install stays silent; multi-version upgrade displays changelog, rewr
         expect(await freshRes.json()).toEqual({ show: false });
         await expect(page.locator('.wn-backdrop')).toHaveCount(0);
 
+        // Configure zh-cn language and Workbench light theme through real UI controls before upgrade.
+        await configureZhCnAndLightThemeViaUi(page);
+
         // 2. Simulate upgrading from 2.9.0-rc.2 to current version on restart.
-        await tearDownServer(server, { removeData: false });
+        await server.stop();
         await mutateUserStorage(dataRoot, async (store) => {
             const user = await store.getItem('user:default-user');
             expect(user).toBeTruthy();
@@ -49,22 +73,16 @@ test('fresh install stays silent; multi-version upgrade displays changelog, rewr
             user.lastSeenRevision = '111111111';
             await store.setItem('user:default-user', user);
         });
-        server = await startServer({
-            batchKey: 'server',
-            scenarioId: 'single-user-upgrade',
-            useExistingDataRoot: dataRoot,
-        });
+        await server.restart();
 
-        await page.addInitScript(() => {
-            window.localStorage.setItem('language', 'zh-cn');
-            window.localStorage.setItem('workbench.prefs.v1', JSON.stringify({ theme: 'light' }));
-        });
         await awaitMainUI(page, server.baseURL);
 
         const backdrop = page.locator('.lw-dialog-backdrop.lw-surface.wn-backdrop');
         await expect(backdrop).toBeVisible({ timeout: 15_000 });
         await expect(backdrop).toHaveAttribute('data-theme', 'light');
-        await expect(backdrop.locator('.lw-dialog-title')).toContainText('已更新至 Luker v');
+        const dialogTitle = (await backdrop.locator('.lw-dialog-title').textContent()) || '';
+        expect(dialogTitle).toMatch(/Luker v/);
+        expect(dialogTitle).toMatch(/[\u4e00-\u9fff]/);
         await expect(backdrop.locator('.wn-range-pill')).toContainText('v2.9.0-rc.2 → v');
 
         // Verify whats-new.css wins over Workbench's @import of tokens.css (620px dialog, not shrunk to 480px).
@@ -82,6 +100,7 @@ test('fresh install stays silent; multi-version upgrade displays changelog, rewr
         expect(versionText).toContain('v2.9.0-rc.4');
         expect(versionText).toContain('v2.9.0-rc.3');
         expect(versionText).not.toContain('v2.9.0-rc.2');
+        expect(versionText).not.toContain('<span v-pre>');
 
         const docLink = backdrop.locator('.wn-body a[href="https://luker.cups.moe/zh-CN/features/workbench"]');
         await expect(docLink).toHaveCount(1);
@@ -102,12 +121,13 @@ test('fresh install stays silent; multi-version upgrade displays changelog, rewr
         expect(await (await postReloadCheck).json()).toEqual({ show: false });
         await expect(page.locator('.wn-backdrop')).toHaveCount(0);
     } finally {
-        await tearDownServer(server);
+        await server.stop();
     }
 });
 
-test('multi-user mode waits for unread critical announcement before displaying What\'s New modal', async ({ page }) => {
-    let server = await startServer({
+test('multi-user mode waits for unread critical announcement before displaying What\'s New modal', async ({ page, resources }) => {
+    const server = await startServer({
+        scope: resources,
         batchKey: 'server',
         scenarioId: 'multi-user-announcement-order',
         extraConfig: { enableUserAccounts: true },
@@ -116,7 +136,7 @@ test('multi-user mode waits for unread critical announcement before displaying W
     markOnboarded({ dataRoot });
 
     try {
-        await tearDownServer(server, { removeData: false });
+        await server.stop();
         await mutateUserStorage(dataRoot, async (store) => {
             const user = await store.getItem('user:default-user');
             expect(user).toBeTruthy();
@@ -136,16 +156,8 @@ test('multi-user mode waits for unread critical announcement before displaying W
             });
         });
 
-        server = await startServer({
-            batchKey: 'server',
-            scenarioId: 'multi-user-announcement-order',
-            extraConfig: { enableUserAccounts: true },
-            useExistingDataRoot: dataRoot,
-        });
+        await server.restart();
 
-        await page.addInitScript(() => {
-            window.localStorage.setItem('language', 'en');
-        });
         await awaitMainUI(page, server.baseURL);
 
         // Critical announcement popup must appear first; What's New must NOT stack over it.
@@ -168,12 +180,13 @@ test('multi-user mode waits for unread critical announcement before displaying W
         await ackPromise;
         await expect(backdrop).toHaveCount(0);
     } finally {
-        await tearDownServer(server);
+        await server.stop();
     }
 });
 
-test('announcements fetch failure still resolves gate and allows What\'s New modal to appear', async ({ page }) => {
-    let server = await startServer({
+test('announcements fetch failure still resolves gate and allows What\'s New modal to appear', async ({ page, resources }) => {
+    const server = await startServer({
+        scope: resources,
         batchKey: 'server',
         scenarioId: 'announcements-fail-whats-new',
         extraConfig: { enableUserAccounts: true },
@@ -182,7 +195,7 @@ test('announcements fetch failure still resolves gate and allows What\'s New mod
     markOnboarded({ dataRoot });
 
     try {
-        await tearDownServer(server, { removeData: false });
+        await server.stop();
         await mutateUserStorage(dataRoot, async (store) => {
             const user = await store.getItem('user:default-user');
             expect(user).toBeTruthy();
@@ -191,12 +204,7 @@ test('announcements fetch failure still resolves gate and allows What\'s New mod
             await store.setItem('user:default-user', user);
         });
 
-        server = await startServer({
-            batchKey: 'server',
-            scenarioId: 'announcements-fail-whats-new',
-            extraConfig: { enableUserAccounts: true },
-            useExistingDataRoot: dataRoot,
-        });
+        await server.restart();
 
         // Simulate announcements backend failure: real announcements.js must still resolve its gate.
         await page.route('**/api/users/announcements/me/list', route => route.fulfill({
@@ -204,9 +212,6 @@ test('announcements fetch failure still resolves gate and allows What\'s New mod
             contentType: 'application/json',
             body: JSON.stringify({ error: 'simulated failure' }),
         }));
-        await page.addInitScript(() => {
-            window.localStorage.setItem('language', 'en');
-        });
         await awaitMainUI(page, server.baseURL);
 
         const backdrop = page.locator('.wn-backdrop');
@@ -214,18 +219,21 @@ test('announcements fetch failure still resolves gate and allows What\'s New mod
         await backdrop.locator('button.lw-btn.is-primary').click();
         await expect(backdrop).toHaveCount(0);
     } finally {
-        await tearDownServer(server);
+        await server.stop();
     }
 });
 
-test('mobile viewport keeps What\'s New modal within viewport, covers full screen scrim, scrolls cleanly, and stacks above Workbench pill', async ({ page }) => {
+test('mobile viewport keeps What\'s New modal within viewport, covers full screen scrim, scrolls cleanly, and stacks above Workbench pill', async ({ page, resources }) => {
     await page.setViewportSize({ width: 390, height: 844 });
-    let server = await startServer({ batchKey: 'server', scenarioId: 'mobile-whats-new-layout' });
+    const server = await startServer({ scope: resources, batchKey: 'server', scenarioId: 'mobile-whats-new-layout' });
     const { dataRoot } = server;
     markOnboarded({ dataRoot });
 
     try {
-        await tearDownServer(server, { removeData: false });
+        await awaitMainUI(page, server.baseURL);
+        await configureZhCnAndLightThemeViaUi(page);
+
+        await server.stop();
         await mutateUserStorage(dataRoot, async (store) => {
             const user = await store.getItem('user:default-user');
             expect(user).toBeTruthy();
@@ -233,16 +241,8 @@ test('mobile viewport keeps What\'s New modal within viewport, covers full scree
             user.lastSeenRevision = '111111111';
             await store.setItem('user:default-user', user);
         });
-        server = await startServer({
-            batchKey: 'server',
-            scenarioId: 'mobile-whats-new-layout',
-            useExistingDataRoot: dataRoot,
-        });
+        await server.restart();
 
-        await page.addInitScript(() => {
-            window.localStorage.setItem('language', 'zh-cn');
-            window.localStorage.setItem('workbench.prefs.v1', JSON.stringify({ theme: 'light' }));
-        });
         await awaitMainUI(page, server.baseURL);
 
         const backdrop = page.locator('.lw-dialog-backdrop.lw-surface.wn-backdrop');
@@ -326,12 +326,11 @@ test('mobile viewport keeps What\'s New modal within viewport, covers full scree
         expect(metrics.bodyScrollHeight).toBeGreaterThan(metrics.bodyClientHeight);
         expect(metrics.bodyTouchAction).toContain('pan-y');
         expect(metrics.bodyOverscroll).toBe('contain');
-        const scrolledTop = await page.evaluate(() => {
-            const body = document.querySelector('.wn-body');
-            body.scrollTop = 240;
-            return body.scrollTop;
-        });
-        expect(scrolledTop).toBeGreaterThan(0);
+        const bodyBox = await backdrop.locator('.wn-body').boundingBox();
+        expect(bodyBox).not.toBeNull();
+        await page.mouse.move(bodyBox.x + bodyBox.width / 2, bodyBox.y + bodyBox.height / 2);
+        await page.mouse.wheel(0, 240);
+        await expect.poll(() => page.evaluate(() => document.querySelector('.wn-body')?.scrollTop ?? 0)).toBeGreaterThan(0);
 
         // 4. Stacks above Workbench layer when present, and initial focus does not paint a stray ring on primary button.
         expect(metrics.backdropZ).toBeGreaterThan(metrics.wbZ);
@@ -345,6 +344,6 @@ test('mobile viewport keeps What\'s New modal within viewport, covers full scree
         await ackPromise;
         await expect(backdrop).toHaveCount(0);
     } finally {
-        await tearDownServer(server);
+        await server.stop();
     }
 });

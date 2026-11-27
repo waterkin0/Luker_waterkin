@@ -2,126 +2,374 @@
 // driver, so a spec drives the same window a user sees: the shell spawns
 // the backend in-process, then swaps its loading page for the local URL.
 //
-// The shell reads two things from its launch: `--port=<n>` (the port to
-// prefer) and `LUKER_DESKTOP_USER_DATA` (the branded data root to use
-// instead of the real `~/Library/Application Support/Luker`). Both are
-// what make a spec isolated from the developer's own install.
+// The shell reads `--port=<n>` (the port to prefer), `LUKER_DESKTOP_USER_DATA`
+// (an explicit data root override), and `LUKER_DESKTOP_DEFAULT_USER_DATA`
+// (isolating the pointer location and default data root).
 
 import { _electron as electron } from '@playwright/test';
-import { spawn } from 'node:child_process';
-import { createRequire } from 'node:module';
-import { mkdirSync, rmSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { reservePort } from './ports.js';
-import { cloneDataDir, SCRATCH_ROOT } from './server.js';
+import { renameSync } from 'node:fs';
+import { isAbsolute, resolve } from 'node:path';
+import {
+    DesktopRuntimeError,
+    PackagedDesktopArtifactError,
+    resolvePackagedDesktopArtifact,
+    resolveSourceDesktopRuntime,
+} from './desktop-artifact.js';
+import { failureFrom, failureGroup } from '../../harness/resources/errors.js';
+import { materializeSeed } from '../../harness/seed.js';
+
+export {
+    DesktopRuntimeError,
+    PackagedDesktopArtifactError,
+    resolvePackagedDesktopArtifact,
+    resolveSourceDesktopRuntime,
+};
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..');
 const DESKTOP_APP_DIR = resolve(REPO_ROOT, 'desktop-app');
-
-// `require('electron')` from inside desktop-app resolves to the absolute
-// path of the installed binary; the root node_modules has no Electron.
-const ELECTRON_EXECUTABLE = createRequire(resolve(DESKTOP_APP_DIR, 'package.json'))('electron');
-
-// The packaged artifact carries the backend under its resources, so it is
-// launched as a plain executable with no application directory.
-const PACKAGED_APP_DIR = resolve(DESKTOP_APP_DIR, 'dist', 'mac-arm64', 'Luker.app');
-const PACKAGED_EXECUTABLE = resolve(PACKAGED_APP_DIR, 'Contents', 'MacOS', 'Luker');
-export const PACKAGED_RESOURCES_DIR = resolve(PACKAGED_APP_DIR, 'Contents', 'Resources');
 
 // The shell loads a bundled file:// page first and swaps to the backend
 // origin once the server announces it is up. `browserLaunch.hostname` is
 // `auto`, so the host may be either loopback spelling.
 const BACKEND_URL = /^https?:\/\/(127\.0\.0\.1|localhost):\d+\//;
 
-// The shell's two terminal states: the backend came up, or it did not and
-// the same window now renders the failure (a file:// loading page
-// carrying `error`). A spec that expects a boot failure must be able to
-// reach the second state, so both count as "settled".
 function isSettled(url) {
     return BACKEND_URL.test(url.href) || (url.protocol === 'file:' && url.searchParams.has('error'));
 }
 
-/**
- * @param {{ scenarioId?: string, passPort?: boolean, port?: number|null, userData?: string|null, defaultUserData?: string|null, seed?: boolean, extraEnv?: Record<string, string>, packaged?: boolean, waitForSettle?: boolean, waitForWindow?: boolean }} [options]
- *   `passPort: false` leaves the port unpinned so the shell probes upward
- *   from its default (the "preferred port is taken" case). `userData`
- *   skips the seed clone, for specs that construct the data root themselves.
- *   `defaultUserData` isolates the pointer location and the default data
- *   root, so a spec can exercise the pointer without touching the real
- *   `~/Library/Application Support/Luker`; it clones the seed unless
- *   `seed: false`. `packaged: true` launches the built artifact instead of
- *   the checkout, so the app carries its own backend and takes no
- *   application directory. `extraEnv` overrides the child environment, for
- *   the settings a test has to vary per launch. `waitForSettle: false`
- *   returns as soon as the shell window exists, for a first navigation the
- *   test has to answer before it can reach the app (an authentication
- *   challenge, for example). `waitForWindow: false` leaves `page` null for
- *   a launch that is expected to quit before showing a window.
- * @returns {Promise<{ electronApp: object, page: object|null, baseURL: string|null, port: number|null, dataRoot: string, userData: string, defaultUserData: string|null, relaunch: () => Promise<void>, waitForExit: () => Promise<void>, close: () => Promise<void> }>}
- */
-export async function launchLukerDesktop({ scenarioId = 'default', passPort = true, port = null, userData = null, defaultUserData = null, seed = true, extraEnv = {}, packaged = false, waitForSettle = true, waitForWindow = true } = {}) {
-    const reservedPort = port ?? await reservePort('desktop');
-    const resolvedUserData = defaultUserData ?? userData ?? resolve(SCRATCH_ROOT, `desktop-${scenarioId}-${reservedPort}`);
-    if (!userData && seed !== false) {
-        mkdirSync(resolvedUserData, { recursive: true });
-        cloneDataDir(resolve(resolvedUserData, 'data'));
+function isProcessAlive(pid) {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (error) {
+        if (error?.code === 'ESRCH') return false;
+        return true;
     }
+}
+
+async function waitForPidExit(pid, timeoutMs = 10_000) {
+    if (!Number.isInteger(pid) || pid <= 0) return;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline && isProcessAlive(pid)) {
+        await new Promise(resolvePromise => setTimeout(resolvePromise, 50));
+    }
+}
+
+function assertManagedScope(scope, requiredMethods) {
+    if (!scope || requiredMethods.some(name => typeof scope[name] !== 'function')) {
+        throw new TypeError(`Desktop startup requires a managed resource scope with ${requiredMethods.join(', ')}`);
+    }
+}
+
+async function resolveManagedDirectory(scope, receipt, label) {
+    if (!receipt || typeof receipt !== 'object') {
+        throw new TypeError(`Desktop ${label} must be a managed owned or borrowed directory receipt`);
+    }
+    if (receipt.ownership === 'borrowed') {
+        if (typeof receipt.path !== 'string' || !isAbsolute(receipt.path)) {
+            throw new TypeError(`Desktop borrowed ${label} requires an absolute path`);
+        }
+        return await scope.borrowDirectory(receipt.path);
+    }
+    if (receipt.ownership === 'owned' || typeof receipt.resourceId === 'string') {
+        return await scope.verifyDirectory(receipt);
+    }
+    throw new TypeError(`Desktop ${label} receipt must declare owned or borrowed ownership`);
+}
+
+async function forceTerminateElectronApp(electronApp) {
+    if (!electronApp) return;
+    const child = typeof electronApp.process === 'function' ? electronApp.process() : null;
+    const pid = child?.pid ?? null;
+    let closeError = null;
+    try {
+        await electronApp.close();
+    } catch (error) {
+        closeError = failureFrom(error, 'Desktop Electron close failed');
+    }
+    if (child && child.exitCode === null && child.signalCode === null && isProcessAlive(pid)) {
+        try { child.kill('SIGTERM'); } catch { /* fall through to SIGKILL */ }
+        await waitForPidExit(pid, 2_000);
+    }
+    if (isProcessAlive(pid)) {
+        try {
+            if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+            else process.kill(pid, 'SIGKILL');
+        } catch (error) {
+            if (error?.code !== 'ESRCH') {
+                const killError = failureFrom(error, `Cannot terminate desktop Electron process ${pid}`);
+                throw closeError ? failureGroup([closeError, killError], 'Desktop Electron close and termination failed') : killError;
+            }
+        }
+        await waitForPidExit(pid, 5_000);
+    }
+    if (isProcessAlive(pid)) {
+        const aliveError = new Error(`Desktop Electron process ${pid} remained alive after SIGKILL`);
+        throw closeError ? failureGroup([closeError, aliveError], 'Desktop Electron process did not terminate') : aliveError;
+    }
+    if (closeError) throw closeError;
+}
+
+/**
+ * @param {{
+ *   scope: object,
+ *   scenarioId?: string,
+ *   passPort?: boolean,
+ *   port?: number|null,
+ *   userData?: object|null,
+ *   defaultUserData?: object|null,
+ *   seed?: boolean,
+ *   extraEnv?: Record<string, string>,
+ *   packaged?: boolean,
+ *   waitForSettle?: boolean,
+ *   waitForWindow?: boolean,
+ *   launchTimeout?: number,
+ *   firstWindowTimeout?: number,
+ *   settleTimeout?: number,
+ *   electronPath?: string|null,
+ *   appDir?: string,
+ *   artifactDir?: string|null,
+ *   artifactManifest?: string|null,
+ *   signal?: AbortSignal,
+ * }} [options]
+ */
+export async function launchLukerDesktop({
+    scope,
+    scenarioId = 'default',
+    passPort = true,
+    port = null,
+    userData = null,
+    defaultUserData = null,
+    seed = true,
+    extraEnv = {},
+    packaged = false,
+    waitForSettle = true,
+    waitForWindow = true,
+    launchTimeout,
+    firstWindowTimeout,
+    settleTimeout = 60_000,
+    electronPath = null,
+    appDir = DESKTOP_APP_DIR,
+    artifactDir = null,
+    artifactManifest = null,
+    signal,
+} = {}) {
+    assertManagedScope(scope, ['directory', 'verifyDirectory', 'borrowDirectory', 'onFinalize', 'release']);
+    if (port !== null && (!Number.isInteger(port) || port < 1 || port > 65535)) {
+        throw new TypeError('Desktop port must be an integer TCP port from 1 to 65535');
+    }
+
+    // Preflight runtime / packaged artifact BEFORE allocating any directories or resources.
+    const artifact = packaged
+        ? resolvePackagedDesktopArtifact({
+            ...(artifactDir ? { artifactDir } : {}),
+            ...(artifactManifest ? { artifactManifest } : {}),
+        })
+        : resolveSourceDesktopRuntime({
+            ...(electronPath ? { electronPath } : {}),
+            appDir,
+        });
+
+    const verifiedDefault = defaultUserData
+        ? await resolveManagedDirectory(scope, defaultUserData, 'defaultUserData')
+        : null;
+    const verifiedUserData = !verifiedDefault && userData
+        ? await resolveManagedDirectory(scope, userData, 'userData')
+        : null;
+    const autoDirectory = (!verifiedDefault && !verifiedUserData)
+        ? await scope.directory(`desktop ${scenarioId}`)
+        : null;
+    const directory = verifiedDefault ?? verifiedUserData ?? autoDirectory;
+    const resolvedUserData = directory.path;
+
+    let autoDirectoryReleased = false;
+    let inFlightLaunch = null;
+    let launchAborted = false;
+    let finalizing = false;
+
+    const releaseAutoDirectory = async () => {
+        if (!autoDirectory || autoDirectoryReleased) return;
+        autoDirectoryReleased = true;
+        const releaseErrors = await scope.release(autoDirectory);
+        if (Array.isArray(releaseErrors) && releaseErrors.length) {
+            throw failureGroup(releaseErrors, `Cannot release auto-created desktop userData ${autoDirectory.path}`);
+        }
+    };
 
     const handle = {
         electronApp: null,
+        pid: null,
         page: null,
         baseURL: null,
         port: null,
         dataRoot: resolve(resolvedUserData, 'data'),
         userData: resolvedUserData,
-        defaultUserData: defaultUserData ?? null,
+        userDataDirectory: directory,
+        defaultUserData: verifiedDefault ? verifiedDefault.path : null,
+        packaged: Boolean(packaged),
+        platform: artifact.platform,
+        arch: artifact.arch,
+        artifact,
     };
 
+    const closeApp = async () => {
+        launchAborted = true;
+        const errors = [];
+        if (inFlightLaunch) {
+            const pending = inFlightLaunch;
+            inFlightLaunch = null;
+            try {
+                const lateApp = await pending;
+                if (lateApp && lateApp !== handle.electronApp) {
+                    try { await forceTerminateElectronApp(lateApp); }
+                    catch (error) { errors.push(error); }
+                }
+            } catch {
+                // Launch already rejected; original error is owned by open().
+            }
+        }
+        const electronApp = handle.electronApp;
+        handle.electronApp = null;
+        handle.pid = null;
+        handle.page = null;
+        handle.baseURL = null;
+        handle.port = null;
+        if (electronApp) {
+            try { await forceTerminateElectronApp(electronApp); }
+            catch (error) { errors.push(error); }
+        }
+        if (errors.length === 1) throw errors[0];
+        if (errors.length > 1) throw failureGroup(errors, `Desktop shutdown failed for ${scenarioId}`);
+    };
+
+    handle.close = async ({ removeData = true } = {}) => {
+        const errors = [];
+        try { await closeApp(); }
+        catch (error) { errors.push(error); }
+        if (removeData) {
+            try { await releaseAutoDirectory(); }
+            catch (error) { errors.push(error); }
+        }
+        if (errors.length === 1) throw errors[0];
+        if (errors.length > 1) throw failureGroup(errors, `Desktop close failed for ${scenarioId}`);
+    };
+
+    // Register framework ownership BEFORE seeding or spawning Electron so any failure,
+    // interruption, or missing test cleanup hook still terminates Electron and reclaims data.
+    await scope.onFinalize({
+        label: `desktop:${scenarioId}`,
+        stage: 'drain',
+        callback: async () => {
+            finalizing = true;
+            await closeApp();
+        },
+    });
+
+    if (!userData && seed !== false) {
+        const seeded = await materializeSeed(scope, {
+            settingsOverrides: { firstRun: false, power_user: { auto_connect: false } },
+        });
+        renameSync(seeded.dataRoot, resolve(resolvedUserData, 'data'));
+    }
+
     const open = async () => {
+        if (finalizing || signal?.aborted) {
+            throw signal?.reason ?? new Error(`Desktop launch aborted for ${scenarioId}`);
+        }
+        launchAborted = false;
         const launchEnv = { ...process.env };
-        if (defaultUserData) {
+        if (verifiedDefault) {
             delete launchEnv.LUKER_DESKTOP_USER_DATA;
             launchEnv.LUKER_DESKTOP_DEFAULT_USER_DATA = resolvedUserData;
         } else {
             launchEnv.LUKER_DESKTOP_USER_DATA = resolvedUserData;
         }
+        if (
+            extraEnv.LUKER_GITHUB_API_BASE === undefined
+            && extraEnv.LUKER_DISABLEUPDATECHECK === undefined
+            && launchEnv.LUKER_GITHUB_API_BASE === undefined
+            && launchEnv.LUKER_DISABLEUPDATECHECK === undefined
+        ) {
+            launchEnv.LUKER_DISABLEUPDATECHECK = 'true';
+        }
         Object.assign(launchEnv, extraEnv);
-        const electronApp = await electron.launch({
-            executablePath: packaged ? PACKAGED_EXECUTABLE : ELECTRON_EXECUTABLE,
-            args: [...(packaged ? [] : [DESKTOP_APP_DIR]), ...(passPort ? [`--port=${reservedPort}`] : [])],
+
+        const launchOptions = {
+            executablePath: artifact.executablePath,
+            args: [
+                ...(packaged ? [] : [artifact.appDir]),
+                ...(passPort && port !== null ? [`--port=${port}`] : []),
+            ],
             env: launchEnv,
-        });
+            ...(launchTimeout !== undefined ? { timeout: launchTimeout } : {}),
+        };
+
+        const launchPromise = electron.launch(launchOptions);
+        inFlightLaunch = launchPromise;
+
+        const onAbort = () => { launchAborted = true; };
+        signal?.addEventListener('abort', onAbort, { once: true });
+
+        let electronApp;
+        try {
+            electronApp = await launchPromise;
+        } finally {
+            signal?.removeEventListener('abort', onAbort);
+            if (inFlightLaunch === launchPromise) inFlightLaunch = null;
+        }
+
+        // Record handle ownership immediately BEFORE firstWindow / waitForURL so any
+        // subsequent failure or interruption terminates this exact process.
         handle.electronApp = electronApp;
-        if (!waitForWindow) {
-            handle.page = null;
-            handle.baseURL = null;
-            handle.port = null;
-            return;
+        handle.pid = electronApp.process()?.pid ?? null;
+
+        if (launchAborted || finalizing || signal?.aborted) {
+            await closeApp();
+            throw signal?.reason ?? new Error(`Desktop launch was aborted before readiness for ${scenarioId}`);
         }
-        const page = await electronApp.firstWindow();
-        // Electron handles beforeunload synchronously on the main process via
-        // will-prevent-unload; stop Playwright's default CDP auto-dismiss from
-        // sending Page.handleJavaScriptDialog for a dialog Electron already closed.
-        page.on('dialog', (dlg) => {
-            if (dlg.type() !== 'beforeunload') {
-                dlg.dismiss().catch(() => {});
+
+        try {
+            if (!waitForWindow) {
+                handle.page = null;
+                handle.baseURL = null;
+                handle.port = null;
+                return;
             }
-        });
-        if (waitForSettle) {
-            await page.waitForURL(u => isSettled(u), { timeout: 60_000 });
-        }
-        const actual = new URL(page.url());
-        handle.page = page;
-        if (BACKEND_URL.test(actual.href)) {
-            handle.baseURL = actual.origin;
-            handle.port = Number(actual.port);
-        } else {
-            handle.baseURL = null;
-            handle.port = null;
+            const page = await electronApp.firstWindow(
+                firstWindowTimeout !== undefined ? { timeout: firstWindowTimeout } : undefined,
+            );
+            page.on('dialog', (dlg) => {
+                if (dlg.type() !== 'beforeunload') {
+                    dlg.dismiss().catch(() => {});
+                }
+            });
+            if (waitForSettle) {
+                await page.waitForURL(u => isSettled(u), { timeout: settleTimeout });
+            }
+            const actual = new URL(page.url());
+            handle.page = page;
+            if (BACKEND_URL.test(actual.href)) {
+                handle.baseURL = actual.origin;
+                handle.port = Number(actual.port);
+            } else {
+                handle.baseURL = null;
+                handle.port = null;
+            }
+        } catch (error) {
+            const primary = failureFrom(error, `Desktop readiness failed for ${scenarioId}`);
+            try { await closeApp(); }
+            catch (cleanupError) {
+                throw failureGroup([primary, cleanupError], `Desktop readiness and shutdown failed for ${scenarioId}`);
+            }
+            throw primary;
         }
     };
 
     handle.relaunch = async () => {
+        if (autoDirectoryReleased) {
+            throw new Error(`Cannot relaunch desktop ${scenarioId}: auto-created userData was already released`);
+        }
         await handle.close({ removeData: false });
         await open();
     };
@@ -145,61 +393,104 @@ export async function launchLukerDesktop({ scenarioId = 'default', passPort = tr
             });
         }
         handle.electronApp = null;
+        handle.pid = null;
         handle.page = null;
         handle.baseURL = null;
         handle.port = null;
     };
 
-    // The data root is a full clone of the seed tree, so a spec that leaves it
-    // behind grows `tests/.e2e-scratch` by one data tree per run. Closing drops
-    // it, except mid-relaunch, where the next open reuses the same directory.
-    handle.close = async ({ removeData = true } = {}) => {
-        const electronApp = handle.electronApp;
-        if (electronApp) {
-            handle.electronApp = null;
-            await electronApp.close();
-        }
-        if (removeData && handle.userData.startsWith(SCRATCH_ROOT)) {
-            rmSync(handle.userData, { recursive: true, force: true });
-        }
-    };
+    try {
+        await open();
+    } catch (error) {
+        const primary = failureFrom(error, `Desktop startup failed for ${scenarioId}`);
+        const errors = [primary];
+        try { await closeApp(); }
+        catch (cleanupError) { errors.push(cleanupError); }
+        try { await releaseAutoDirectory(); }
+        catch (releaseError) { errors.push(releaseError); }
+        throw errors.length === 1 ? primary : failureGroup(errors, `Desktop startup and cleanup failed for ${scenarioId}`);
+    }
 
-    await open();
     return handle;
 }
 
 /**
- * Launch the shell without Playwright's driver. A startup that is expected to
- * quit before showing a window cannot be attached to with `electron.launch`,
- * because the process is gone before the driver connects.
- * @param {{ defaultUserData: string, port?: number|null, extraEnv?: Record<string, string> }} options
- * @returns {{ child: import('node:child_process').ChildProcess, waitForExit: () => Promise<{ code: number|null, signal: string|null }> }}
+ * Launch the shell through the managed process owner without Playwright's
+ * Electron driver for startups expected to quit before showing a window.
  */
-export function spawnLukerDesktop({ defaultUserData, port = null, extraEnv = {} }) {
+export async function spawnLukerDesktop({
+    scope,
+    defaultUserData,
+    port = null,
+    extraEnv = {},
+    packaged = false,
+    electronPath = null,
+    appDir = DESKTOP_APP_DIR,
+    artifactDir = null,
+    artifactManifest = null,
+    expectedExit = { code: 0 },
+} = {}) {
+    assertManagedScope(scope, ['process', 'verifyDirectory', 'borrowDirectory']);
+    if (port !== null && (!Number.isInteger(port) || port < 1 || port > 65535)) {
+        throw new TypeError('Desktop port must be an integer TCP port from 1 to 65535');
+    }
+    const verifiedDefault = await resolveManagedDirectory(scope, defaultUserData, 'defaultUserData');
+    const artifact = packaged
+        ? resolvePackagedDesktopArtifact({
+            ...(artifactDir ? { artifactDir } : {}),
+            ...(artifactManifest ? { artifactManifest } : {}),
+        })
+        : resolveSourceDesktopRuntime({
+            ...(electronPath ? { electronPath } : {}),
+            appDir,
+        });
+
     const env = { ...process.env };
     delete env.LUKER_DESKTOP_USER_DATA;
-    env.LUKER_DESKTOP_DEFAULT_USER_DATA = defaultUserData;
+    env.LUKER_DESKTOP_DEFAULT_USER_DATA = verifiedDefault.path;
     Object.assign(env, extraEnv);
 
-    const child = spawn(ELECTRON_EXECUTABLE, [
-        DESKTOP_APP_DIR,
-        ...(port ? [`--port=${port}`] : []),
-    ], { env, stdio: 'ignore' });
+    const command = [
+        artifact.executablePath,
+        ...(packaged ? [] : [artifact.appDir]),
+        ...(port !== null ? [`--port=${port}`] : []),
+    ];
+    const dependsOn = verifiedDefault.ownership === 'owned' && verifiedDefault.resourceId
+        ? [verifiedDefault.resourceId]
+        : [];
 
-    const exited = new Promise((resolvePromise, rejectPromise) => {
-        const timeout = setTimeout(
-            () => rejectPromise(new Error('Timed out waiting for the desktop app to exit.')),
-            30_000,
-        );
-        child.once('error', (error) => {
-            clearTimeout(timeout);
-            rejectPromise(error);
-        });
-        child.once('exit', (code, signal) => {
-            clearTimeout(timeout);
-            resolvePromise({ code, signal });
-        });
+    const lease = await scope.process({
+        label: packaged ? 'desktop-packaged-spawn' : 'desktop-source-spawn',
+        command,
+        env,
+        readyLine: { onSpawn: true },
+        expectedExit,
+        dependsOn,
     });
 
-    return { child, waitForExit: () => exited };
+    const waitForExit = async (timeoutMs = 30_000) => {
+        const exitedPromise = typeof lease.waitForExit === 'function' ? lease.waitForExit() : lease.exited;
+        let timer;
+        try {
+            return await Promise.race([
+                exitedPromise,
+                new Promise((_, reject) => {
+                    timer = setTimeout(
+                        () => reject(new Error('Timed out waiting for the desktop app to exit.')),
+                        timeoutMs,
+                    );
+                }),
+            ]);
+        } finally {
+            clearTimeout(timer);
+        }
+    };
+
+    return Object.freeze({
+        resourceId: lease.resourceId,
+        pid: lease.pid,
+        waitForExit,
+        stop: () => lease.stop(),
+        kill: signal => lease.kill(signal),
+    });
 }

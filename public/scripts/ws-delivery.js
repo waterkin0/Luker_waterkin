@@ -2,7 +2,84 @@
 
 const TICKET_PROTOCOL_PREFIX = 'luker-ws-ticket.';
 const TRANSIENT_SESSION_HEADER = 'X-Luker-Transient-Session';
+const RESPONSE_META_REQUEST_ID_HEADER = 'x-luker-request-id';
+const RESPONSE_META_GENERATION_ID_HEADER = 'x-luker-generation-id';
 const DEFAULT_RECONNECT_BACKOFF_MS = 500;
+// Retain request-id metadata lookup briefly after stream settle so outer fetch
+// wrappers that asynchronously construct a new Response from the drained body
+// can still resolve WS metadata via forwarded response headers.
+const SETTLED_META_RETENTION_MS = 60_000;
+
+/**
+ * Out-of-band Luker metadata store keyed by proxied `Response` instances.
+ * Internal server metadata (`generation_id`, `persisted`, `status`,
+ * `plain_text_function_call`, etc.) arrives on dedicated WS `meta` frames and
+ * is never mixed into `response.body`.
+ * @type {WeakMap<object, { latest: object | null, listeners: Set<(meta: object) => void> }>}
+ */
+const responseMetaStore = new WeakMap();
+
+/**
+ * Header-keyed fallback index (`requestId -> metaSlot`) used when an outer
+ * `window.fetch` wrapper returns a newly constructed `Response` preserving the
+ * `x-luker-request-id` / `x-luker-generation-id` headers.
+ * @type {Map<string, { latest: object | null, listeners: Set<(meta: object) => void> }>}
+ */
+const responseMetaByRequestId = new Map();
+
+function resolveResponseMetaSlot(response) {
+    if (!response || (typeof response !== 'object' && typeof response !== 'function')) return null;
+    const direct = responseMetaStore.get(response);
+    if (direct) return direct;
+    const headers = response.headers;
+    if (headers && typeof headers.get === 'function') {
+        const reqId = String(
+            headers.get(RESPONSE_META_REQUEST_ID_HEADER)
+            || headers.get(RESPONSE_META_GENERATION_ID_HEADER)
+            || '',
+        ).trim();
+        if (reqId) {
+            const byId = responseMetaByRequestId.get(reqId);
+            if (byId) {
+                responseMetaStore.set(response, byId);
+                return byId;
+            }
+        }
+    }
+    return null;
+}
+
+/**
+ * Read the latest out-of-band Luker metadata received for a proxied Response.
+ * @param {Response|null|undefined} response
+ * @returns {object|null}
+ */
+export function getLukerResponseMeta(response) {
+    const slot = resolveResponseMetaSlot(response);
+    return slot?.latest ? { ...slot.latest } : null;
+}
+
+/**
+ * Subscribe to out-of-band Luker metadata frames received for a proxied
+ * Response. Invokes `listener` immediately when metadata has already arrived.
+ * @param {Response|null|undefined} response
+ * @param {(meta: object) => void} listener
+ * @returns {() => void} Disposer
+ */
+export function onLukerResponseMeta(response, listener) {
+    if (!response || typeof listener !== 'function') return () => {};
+    const slot = resolveResponseMetaSlot(response);
+    if (!slot) return () => {};
+    if (slot.latest) {
+        try {
+            listener({ ...slot.latest });
+        } catch (err) {
+            console.error('[ws-delivery] onLukerResponseMeta listener threw:', err);
+        }
+    }
+    slot.listeners.add(listener);
+    return () => { slot.listeners.delete(listener); };
+}
 
 function readTransientSessionHeader(headers) {
     if (!headers || typeof headers !== 'object') return undefined;
@@ -134,7 +211,7 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
         try {
             if (typeof entry.onTimeout === 'function') entry.onTimeout(requestId);
         } catch (cbErr) {
-            console.warn('[ws-delivery] onTimeout callback threw:', cbErr?.message || cbErr);
+            console.error('[ws-delivery] onTimeout callback threw:', cbErr);
         }
     }
 
@@ -243,6 +320,16 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
                 }
                 const bytes = Uint8Array.from(atob(msg.data), c => c.charCodeAt(0));
                 try { entry.controller.enqueue(bytes); } catch { /* ignore */ }
+            } else if (msg.type === 'meta') {
+                if (typeof msg.seq === 'number') entry.lastSeq = msg.seq;
+                armEntryTimer(msg.request_id, entry);
+                const incoming = (msg.meta && typeof msg.meta === 'object') ? msg.meta : {};
+                entry.meta = { ...(entry.meta || {}), ...incoming };
+                if (typeof entry.onMeta === 'function') {
+                    try { entry.onMeta({ ...entry.meta }); } catch (cbErr) {
+                        console.error('[ws-delivery] onMeta callback threw:', cbErr);
+                    }
+                }
             } else if (msg.type === 'end') {
                 disarmEntryTimer(entry);
                 detachAbortListener(entry);
@@ -253,6 +340,7 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
                 }
                 try { entry.controller.close(); } catch { /* ignore */ }
                 pending.delete(msg.request_id);
+                entry.onSettle?.();
             } else if (msg.type === 'error') {
                 disarmEntryTimer(entry);
                 detachAbortListener(entry);
@@ -270,29 +358,33 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
                     }
                     try { entry.controller.error(abortErr); } catch { /* ignore */ }
                     pending.delete(msg.request_id);
+                    entry.onSettle?.();
                     if (typeof entry.onServerAbort === 'function') {
                         try { entry.onServerAbort(msg.request_id, msg); } catch (cbErr) {
-                            console.warn('[ws-delivery] onServerAbort callback threw:', cbErr?.message || cbErr);
+                            console.error('[ws-delivery] onServerAbort callback threw:', cbErr);
                         }
                     }
                     return;
                 }
                 // Structured error frame from dispatch (thrown Error path).
                 // If head hasn't resolved, surface as HTTP 502 with the
-                // error message as body so callers can do `await response.text()`
-                // or `await response.json()` for diagnostics without hanging.
-                // If head already resolved (error mid-stream), error the
-                // caller's stream so `for await response.body` throws.
+                // legacy handler's JSON error body so every backend client
+                // (chat-completion, kobold, text-generation) can parse the
+                // message and show the user-visible failure. If head already
+                // resolved (error mid-stream), error the caller's stream so
+                // `for await response.body` throws.
                 if (!entry.headResolved) {
                     entry.headResolved = true;
                     const errMsg = msg.message || msg.code || 'ws delivery error';
-                    entry.resolveHead({ status: 502, headers: { 'content-type': 'text/plain' } });
-                    try { entry.controller.enqueue(new TextEncoder().encode(errMsg)); } catch { /* ignore */ }
+                    const body = JSON.stringify({ error: { message: errMsg } });
+                    entry.resolveHead({ status: 502, headers: { 'content-type': 'application/json' } });
+                    try { entry.controller.enqueue(new TextEncoder().encode(body)); } catch { /* ignore */ }
                     try { entry.controller.close(); } catch { /* ignore */ }
                 } else {
                     try { entry.controller.error(new Error(msg.message || msg.code || 'ws delivery error')); } catch { /* ignore */ }
                 }
                 pending.delete(msg.request_id);
+                entry.onSettle?.();
             }
         };
         // NOTE: onclose and onerror are intentionally NOT re-installed here.
@@ -399,6 +491,9 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
             // its own AbortController so retry / auto-continue paths see a
             // user-style stop, not a retriable transport failure.
             onServerAbort: typeof options.onServerAbort === 'function' ? options.onServerAbort : null,
+            onMeta: typeof options.onMeta === 'function' ? options.onMeta : null,
+            onSettle: typeof options.onSettle === 'function' ? options.onSettle : null,
+            meta: null,
             timeoutTimer: null,
             detachAbort: null,
         };
@@ -435,7 +530,7 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
                 unsubscribe(requestId, abortErr);
                 if (typeof options.onAbort === 'function') {
                     try { options.onAbort(requestId); } catch (cbErr) {
-                        console.warn('[ws-delivery] onAbort callback threw:', cbErr?.message || cbErr);
+                        console.error('[ws-delivery] onAbort callback threw:', cbErr);
                     }
                 }
             };
@@ -490,6 +585,7 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
             }
         }
         pending.delete(requestId);
+        entry?.onSettle?.();
     }
 
     return {
@@ -535,6 +631,7 @@ export function createLukerDelivery({ reconnectBackoffMs = DEFAULT_RECONNECT_BAC
                 if (entry.controller) {
                     try { entry.controller.error(new Error('ws-delivery: closed')); } catch { /* ignore */ }
                 }
+                entry.onSettle?.();
             }
             pending.clear();
         },
@@ -613,12 +710,12 @@ function defaultShouldProxy(url) {
 
 export function installFetchProxy(delivery, options = {}) {
     // Default target = top window; iframe callers pass `iframe.contentWindow`
-    // so the proxy lands in the iframe's realm. TavernHelper (JS-Slash-Runner)
-    // and similar third-party runtimes execute user scripts inside a
-    // `TH-render` iframe whose own `window.fetch` was never proxied, so calls
-    // to `/api/backends/*/generate` from those scripts hit the runner's
-    // immediate `{}` body and never subscribe to the WS delivery — see
-    // installFetchProxyForAllIframes below for the iframe lifecycle driver.
+    // so the proxy lands in the iframe's realm. Script runtimes that sandbox
+    // user scripts inside their own same-origin iframe leave that iframe's
+    // `window.fetch` unproxied, so calls to `/api/backends/*/generate` from
+    // those scripts hit the runner's immediate `{}` body and never subscribe
+    // to the WS delivery — see installFetchProxyForAllIframes below for the
+    // iframe lifecycle driver.
     const targetWindow = options.targetWindow || window;
 
     // Idempotency: re-install on the same window is a no-op that returns the
@@ -713,6 +810,22 @@ export function installFetchProxy(delivery, options = {}) {
         httpResp.headers.forEach((v, k) => {
             if (k.toLowerCase().startsWith('x-luker-')) initialHeaders[k] = v;
         });
+        const metaSlot = {
+            latest: null,
+            listeners: new Set(),
+        };
+        let metaCleanupTimer = null;
+        const scheduleMetaCleanup = () => {
+            if (metaCleanupTimer) return;
+            metaCleanupTimer = setTimeout(() => {
+                metaCleanupTimer = null;
+                if (responseMetaByRequestId.get(requestId) === metaSlot) {
+                    responseMetaByRequestId.delete(requestId);
+                }
+            }, SETTLED_META_RETENTION_MS);
+            if (typeof metaCleanupTimer?.unref === 'function') metaCleanupTimer.unref();
+        };
+        responseMetaByRequestId.set(requestId, metaSlot);
         const { stream, headPromise } = delivery.subscribe(requestId, initialHeaders, {
             transientSessionId,
             timeoutMs: requestTimeoutMs,
@@ -730,6 +843,17 @@ export function installFetchProxy(delivery, options = {}) {
             onServerAbort: typeof options.onServerAbort === 'function'
                 ? options.onServerAbort
                 : null,
+            onMeta: (meta) => {
+                metaSlot.latest = { ...(metaSlot.latest || {}), ...(meta || {}) };
+                for (const listener of [...metaSlot.listeners]) {
+                    try {
+                        listener({ ...metaSlot.latest });
+                    } catch (err) {
+                        console.error('[ws-delivery] response meta listener threw:', err);
+                    }
+                }
+            },
+            onSettle: scheduleMetaCleanup,
         });
         console.info(`[ws-delivery] proxiedFetch subscribe request_id=${requestId} url=${String(url).split('?')[0]}`);
         // Wait for the dispatch to publish upstream {status, headers} via a
@@ -739,20 +863,29 @@ export function installFetchProxy(delivery, options = {}) {
         // reflects the real upstream status (401/429/500/etc) instead of a
         // synthetic 200, so existing client-side branches that check
         // `response.status` or `!response.ok` fire correctly.
-        const head = await headPromise;
+        let head;
+        try {
+            head = await headPromise;
+        } catch (err) {
+            scheduleMetaCleanup();
+            throw err;
+        }
         console.info(`[ws-delivery] head resolved request_id=${requestId} status=${head.status}`);
         const defaultContentType = isStreamRequest
             ? 'text/event-stream; charset=utf-8'
             : 'application/json; charset=utf-8';
         const mergedHeaders = {
             ...initialHeaders,
+            [RESPONSE_META_REQUEST_ID_HEADER]: requestId,
             'content-type': defaultContentType,
             ...(head.headers || {}),
         };
-        return new Response(stream, {
+        const resp = new Response(stream, {
             status: head.status || 200,
             headers: mergedHeaders,
         });
+        responseMetaStore.set(resp, metaSlot);
+        return resp;
     }
 
     targetWindow.fetch = proxiedFetch;
@@ -772,8 +905,8 @@ export function installFetchProxy(delivery, options = {}) {
  * `contentWindow` access is the browser contract for cross-origin isolation,
  * not an actionable failure).
  *
- * Motivation: TavernHelper's JS-Slash-Runner (and any script runtime that
- * sandboxes user scripts inside `<iframe>`) gives each script its own
+ * Motivation: any script runtime that sandboxes user scripts inside
+ * `<iframe>` gives each script its own
  * `window.fetch` untouched by the top-window proxy. Under the runner-based
  * `/generate` architecture (src/luker-dispatch/runner.js) the HTTP body is
  * always `{}` and the real payload lands over WebSocket delivery, so iframe
@@ -783,11 +916,11 @@ export function installFetchProxy(delivery, options = {}) {
  *
  * Lifecycle coverage is deliberately three-step and none is optional:
  *   1. Patch existing iframes at install time — covers iframes that already
- *      landed in the DOM before delivery boot (unlikely for TH-render at
- *      first-load, but not zero for pre-warmed / pinned messages).
- *   2. MutationObserver — TH-render iframes are runtime-created (per rendered
+ *      landed in the DOM before delivery boot (unlikely for sandbox iframes
+ *      at first-load, but not zero for pre-warmed / pinned messages).
+ *   2. MutationObserver — sandbox iframes are runtime-created (per rendered
  *      message / per script activation); without this, we cover exactly zero
- *      TavernHelper scripts in the common case.
+ *      such scripts in the common case.
  *   3. `iframe.load` event re-patch — browsers reset `contentWindow.fetch`
  *      on navigate / reload / srcdoc rewrite. `installFetchProxy` is
  *      idempotent per-window so redundant patch calls are harmless.
@@ -815,7 +948,7 @@ export function installFetchProxyForAllIframes(delivery, options = {}) {
             // exotic iframe type) surface loudly — swallowing would hide the
             // exact "generate requests silently fail" class of bug this whole
             // module exists to prevent.
-            console.warn('[ws-delivery] iframe fetch patch failed:', err?.message || err);
+            console.error('[ws-delivery] iframe fetch patch failed:', err);
         }
     }
 
@@ -830,7 +963,7 @@ export function installFetchProxyForAllIframes(delivery, options = {}) {
     }
 
     // Step 2 + 3: watch for iframes added at any depth. `subtree: true` so we
-    // pick up iframes wrapped inside a container element (TH-render wraps
+    // pick up iframes wrapped inside a container element (sandbox runtimes wrap
     // iframes inside a `.mes` bubble subtree, not as direct <body> children).
     const mo = new MutationObserver(mutations => {
         for (const m of mutations) {

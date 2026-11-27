@@ -9,20 +9,15 @@
  *
  * This module owns:
  *
- *   1. The runtime budget readers (`getAgendaPlannerMaxRounds`,
- *      `getAgendaMaxConcurrentAgents`, `getAgendaMaxTotalRuns`) that
- *      pin global defaults at runtime; bounds match the limits the
- *      sanitizer enforces.
+ *   1. The default runtime budget constants (`DEFAULT_AGENDA_PLANNER_MAX_ROUNDS`,
+ *      `DEFAULT_AGENDA_MAX_CONCURRENT_AGENTS`, `DEFAULT_AGENDA_MAX_TOTAL_RUNS`).
  *   2. The available-agents prompt block builder
  *      (`buildAgendaAvailableAgentsText`) used by the planner prompt.
  *   3. `sanitizeAgendaWorkingProfile` — the canonical normalizer. Coerces
  *      planner / agents / finalAgentId / limits into the runtime shape,
  *      clones over `defaultAgendaAgents.finalizer` when no agents are
- *      defined, and clamps each limit to the same bounds the budget
- *      readers enforce.
- *   4. `cloneAgendaWorkingProfileFromSettings` / `cloneAgendaWorkingProfileFromEditor`
- *      — the two factories that bridge persistence-shape and editor-shape
- *      respectively into a runtime profile.
+ *      defined, and normalizes each limit to its bounded range.
+ *   4. `cloneAgendaWorkingProfileFromEditor` — bridges the editor shape into a runtime profile.
  *   5. `buildAgendaProfileForRuntime` — wraps a sanitized profile in the
  *      runtime envelope (`{ source: 'agenda', mode: ORCH_EXECUTION_MODE_AGENDA, … }`)
  *      that runtime callers expect alongside spec-mode profiles.
@@ -31,14 +26,13 @@
  *      the editor-only fields (`avatar`, `enabled`).
  */
 
-const extension_settings = Luker.getContext().extensionSettings;
 import {
     ORCH_EXECUTION_MODE_AGENDA,
     defaultAgendaAgents,
 } from './defaults.js';
 import {
     createAgendaPlannerDraft,
-    sanitizeIdentifierToken,
+    resolveStoredIdReference,
     sanitizePresetMap,
 } from './editable-spec.js';
 import { sanitizeAgentToolFlags, seedDefaultLayer2Customs } from './persistence.js';
@@ -47,19 +41,9 @@ import { sanitizeCustomTools } from './custom-tools-sanitize.js';
 import { seedDefaultCustomToolsIfNeeded } from './seed-default-custom-tools.js';
 import { sanitizeLorebookFilter } from './lorebook-filter.js';
 
-const MODULE_NAME = 'orchestrator';
-
-export function getAgendaPlannerMaxRounds(source = extension_settings[MODULE_NAME]) {
-    return Math.max(1, Math.floor(Number(source?.agendaPlannerMaxRounds) || 6));
-}
-
-export function getAgendaMaxConcurrentAgents(source = extension_settings[MODULE_NAME]) {
-    return Math.max(1, Math.floor(Number(source?.agendaMaxConcurrentAgents) || 3));
-}
-
-export function getAgendaMaxTotalRuns(source = extension_settings[MODULE_NAME]) {
-    return Math.max(1, Math.floor(Number(source?.agendaMaxTotalRuns) || 24));
-}
+export const DEFAULT_AGENDA_PLANNER_MAX_ROUNDS = 6;
+export const DEFAULT_AGENDA_MAX_CONCURRENT_AGENTS = 3;
+export const DEFAULT_AGENDA_MAX_TOTAL_RUNS = 24;
 
 export function buildAgendaAvailableAgentsText(profile = {}) {
     const agents = profile?.agents && typeof profile.agents === 'object' ? profile.agents : {};
@@ -98,16 +82,12 @@ export function sanitizeAgendaWorkingProfile(workingProfile = null) {
     if (Object.keys(agents).length === 0) {
         agents.finalizer = structuredClone(defaultAgendaAgents.finalizer);
     }
-    const finalAgentId = sanitizeIdentifierToken(
-        source?.finalAgentId,
-        agents.finalizer ? 'finalizer' : (Object.keys(agents)[0] || 'finalizer'),
-    );
+    const fallbackFinalAgentId = agents.finalizer ? 'finalizer' : (Object.keys(agents)[0] || 'finalizer');
+    const finalAgentId = resolveStoredIdReference(agents, source?.finalAgentId);
     return {
         planner,
         agents,
-        finalAgentId: agents[finalAgentId]
-            ? finalAgentId
-            : (agents.finalizer ? 'finalizer' : (Object.keys(agents)[0] || 'finalizer')),
+        finalAgentId: finalAgentId && agents[finalAgentId] ? finalAgentId : fallbackFinalAgentId,
         limits: {
             plannerMaxRounds: Math.max(1, Math.floor(Number(limitsSource?.plannerMaxRounds) || 6)),
             maxConcurrentAgents: Math.max(1, Math.floor(Number(limitsSource?.maxConcurrentAgents) || 3)),
@@ -189,19 +169,12 @@ export function ensureAgendaEditorIntegrity(editor) {
     }
 }
 
-export function cloneAgendaWorkingProfileFromSettings(settings) {
-    return sanitizeAgendaWorkingProfile({
-        planner: settings?.agendaPlanner || {
-            userPromptTemplate: settings?.agendaPlannerPrompt,
-        },
-        agents: sanitizePresetMap(settings?.agendaAgents),
-        finalAgentId: sanitizeIdentifierToken(settings?.agendaFinalAgentId, 'finalizer'),
-        limits: {
-            plannerMaxRounds: Number(settings?.agendaPlannerMaxRounds || 6),
-            maxConcurrentAgents: Number(settings?.agendaMaxConcurrentAgents || 3),
-            maxTotalRuns: Number(settings?.agendaMaxTotalRuns || 24),
-        },
-    });
+/**
+ * Point an agenda editor draft's final agent at the agent `value`
+ * resolves to; an empty value keeps the current final agent.
+ */
+export function setAgendaEditorFinalAgent(editor, value) {
+    editor.finalAgentId = resolveStoredIdReference(editor.agents, value) || editor.finalAgentId || 'finalizer';
 }
 
 export function cloneAgendaWorkingProfileFromEditor(editor) {

@@ -14,7 +14,15 @@ export const DUMP_TABLES = Object.freeze([
     { name: 'chat_states', cols: ['handle', 'char_dir', 'name', 'is_group', 'group_id', 'namespace', 'doc'], key: ['char_dir', 'name', 'is_group', 'group_id', 'namespace'] },
 ]);
 
-export async function readExistingSqlTables(query, kind) {
+const chatTable = DUMP_TABLES.find(table => table.name === 'chats');
+const legacyChatColumns = chatTable.cols.slice(0, -2);
+export const DUMP_RESTORE_TABLES = Object.freeze([
+    ...DUMP_TABLES,
+    { ...chatTable, cols: legacyChatColumns },
+    ...chatTable.cols.slice(-2).map(column => ({ ...chatTable, cols: [...legacyChatColumns, column] })),
+]);
+
+export async function readExistingSqlSchema(query, kind) {
     const columns = kind === 'mysql'
         ? await query('SELECT TABLE_NAME AS table_name, COLUMN_NAME AS column_name FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()', [])
         : await query(`SELECT c.relname AS table_name, a.attname AS column_name FROM pg_catalog.pg_class c
@@ -26,10 +34,12 @@ export async function readExistingSqlTables(query, kind) {
         byName.get(table).add(column);
     }
 
+    let schemaVersion = 1;
     if (byName.has('_storage_meta')) {
         const metaKey = kind === 'mysql' ? '`key`' : '"key"';
         const [row] = await query(`SELECT value FROM _storage_meta WHERE ${metaKey}=?`, ['schema_version']);
-        if (row && !['1', '2'].includes(String(row.value))) throw new Error('Unsupported existing SQL schema version');
+        if (row) schemaVersion = Number(row.value);
+        if (![1, 2, 3].includes(schemaVersion)) throw new Error('Unsupported existing SQL schema version');
     }
 
     if (kind === 'mysql') {
@@ -46,7 +56,7 @@ export async function readExistingSqlTables(query, kind) {
         }
     }
 
-    return DUMP_TABLES.flatMap(table => {
+    const tables = DUMP_TABLES.flatMap(table => {
         const existing = byName.get(table.name);
         if (!existing) return [];
         const optional = table.name === 'chats' ? new Set(['message_storage', 'message_bytes']) : new Set();
@@ -55,6 +65,7 @@ export async function readExistingSqlTables(query, kind) {
         }
         return [{ ...table, cols: table.cols.filter(column => existing.has(column)) }];
     });
+    return { tables, schemaVersion };
 }
 
 export async function collectTargetRows(query, tables, toOwner = handle => handle) {

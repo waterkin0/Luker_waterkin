@@ -3,14 +3,30 @@ import mysql from 'mysql2/promise';
 import { MysqlTransaction } from './mysql-engine-transaction.js';
 import { CURRENT_SCHEMA_VERSION, initSchema } from './mysql-schema.js';
 import { dumpSqlChatMessages } from './sql-chat-messages.js';
-import { USER_DELETE_TABLES, replayUserDump } from './sql-user-restore.js';
 import { createSqlStorageInspection } from './sql-storage-inspector.js';
-import { DUMP_TABLES, collectTargetRows, dumpExistingSqlUser, readExistingSqlTables } from './sql-migration-target.js';
+import { DUMP_TABLES, DUMP_RESTORE_TABLES, collectTargetRows, dumpExistingSqlUser, readExistingSqlSchema } from './sql-migration-target.js';
 import { withRetry } from '../retry.js';
+import { completeTransaction, TransactionOutcomeUnknownError } from '../transaction-outcome.js';
 import { logEngineError } from '../engine-logger.js';
+import { dumpInsertSql, replaySqlDump } from './sql-dump-replay.js';
+import { deleteUserRows } from './user-tables.js';
 
 const DEFAULT_ACQUIRE_TIMEOUT_MS = 30_000;
 const DEFAULT_RETRIES = { transient: 3 };
+
+// Constraint violations, then values strict mode refuses for their column type.
+const DUMP_INVALID_ROW_ERRORS = new Set([
+    'ER_DUP_ENTRY', 'ER_NO_REFERENCED_ROW', 'ER_NO_REFERENCED_ROW_2',
+    'ER_BAD_NULL_ERROR', 'ER_CHECK_CONSTRAINT_VIOLATED',
+    'ER_INVALID_JSON_TEXT', 'ER_TRUNCATED_WRONG_VALUE', 'ER_TRUNCATED_WRONG_VALUE_FOR_FIELD',
+    'ER_WARN_DATA_OUT_OF_RANGE', 'ER_DATA_TOO_LONG', 'WARN_DATA_TRUNCATED',
+]);
+
+const DUMP_DIALECT = Object.freeze({
+    tables: DUMP_RESTORE_TABLES,
+    placeholder: () => '?',
+    isInvalidRow: (err) => DUMP_INVALID_ROW_ERRORS.has(err?.code),
+});
 
 // mysql2 parses JSON columns into JS objects by default; Postgres returns
 // JSONB as JS objects too. Normalize to JSON.stringify so `restoreUser` re-
@@ -111,6 +127,19 @@ export class MysqlEngine {
             enableKeepAlive: true,
             keepAliveInitialDelay: 10_000,
         });
+        // mysql2/promise PromisePool only forwards acquire/connection/enqueue/release
+        // from its underlying BasePool (which never emits 'error' itself; individual
+        // PoolConnection instances do). Attach an error listener on each created raw
+        // connection so idle or unleased socket errors are logged and never crash Node
+        // as unhandled 'error' events, without double-logging when an active caller
+        // listener is attached via PromiseConnection's inheritEvents bridge.
+        this._pool.on('connection', rawConn => {
+            rawConn.on('error', error => {
+                if (rawConn._released || rawConn.listenerCount('error') === 1) {
+                    logEngineError(this.kind, 'idle-connection', null, error);
+                }
+            });
+        });
         // Lazy schema bootstrap: first ping / withTransaction triggers
         // initSchema once and caches the promise so concurrent first calls
         // share the work. Mirrors SqliteEngine's _dbFor(handle) bootstrap.
@@ -135,10 +164,18 @@ export class MysqlEngine {
         try {
             await withRetry(async () => {
                 const conn = await acquireWithTimeout(this._pool, this._acquireTimeoutMs);
+                let connectionErrored = false;
+                const onConnectionError = error => {
+                    connectionErrored = true;
+                    logEngineError(this.kind, 'ping-connection', handle ?? null, error);
+                };
+                conn.on('error', onConnectionError);
                 try {
                     await conn.query('SELECT 1');
                 } finally {
-                    conn.release();
+                    conn.removeListener('error', onConnectionError);
+                    if (connectionErrored) conn.destroy();
+                    else conn.release();
                 }
             }, { retries: this._retries.transient });
         } catch (err) {
@@ -147,25 +184,36 @@ export class MysqlEngine {
         }
     }
 
+    async _runConnTransaction(conn, handle, errorOp, fn) {
+        let began = false;
+        let failure;
+        let connectionErrored = false;
+        const onConnectionError = error => {
+            connectionErrored = true;
+            failure = error;
+            logEngineError(this.kind, errorOp, handle, error);
+        };
+        conn.on('error', onConnectionError);
+        try {
+            await conn.beginTransaction();
+            began = true;
+            return await completeTransaction(() => fn(conn), () => conn.commit(), () => conn.rollback());
+        } catch (error) {
+            failure = error;
+            throw error;
+        } finally {
+            conn.removeListener('error', onConnectionError);
+            if (connectionErrored || (failure && (!began || failure instanceof TransactionOutcomeUnknownError))) conn.destroy();
+            else conn.release();
+        }
+    }
+
     async withTransaction(handle, fn) {
         await this._ensureSchema();
         try {
             return await withRetry(async () => {
                 const conn = await acquireWithTimeout(this._pool, this._acquireTimeoutMs);
-                try {
-                    await conn.beginTransaction();
-                    const tx = new MysqlTransaction({ conn, handle });
-                    try {
-                        const result = await fn(tx);
-                        await conn.commit();
-                        return result;
-                    } catch (err) {
-                        try { await conn.rollback(); } catch { /* engine may already have rolled back */ }
-                        throw err;
-                    }
-                } finally {
-                    conn.release();
-                }
+                return this._runConnTransaction(conn, handle, 'tx-connection', () => fn(new MysqlTransaction({ conn, handle })));
             }, { retries: this._retries.transient });
         } catch (err) {
             logEngineError(this.kind, 'tx', handle, err);
@@ -181,7 +229,7 @@ export class MysqlEngine {
      * intentionally left alone.
      *
      * Table order matters where there are FKs: child rows first (chat_states
-     * has an FK on chats), then parents, then unrelated singletons. The list
+     * has an FK on chats), then parents, then unrelated singletons. `DELETE_USER_TABLES`
      * is the canonical 9 user-data tables from migrations/mysql/0001-initial.sql.
      * @param {string} handle
      */
@@ -190,20 +238,7 @@ export class MysqlEngine {
         try {
             await withRetry(async () => {
                 const conn = await acquireWithTimeout(this._pool, this._acquireTimeoutMs);
-                try {
-                    await conn.beginTransaction();
-                    try {
-                        for (const table of USER_DELETE_TABLES) {
-                            await conn.query(`DELETE FROM ${table} WHERE handle = ?`, [handle]);
-                        }
-                        await conn.commit();
-                    } catch (err) {
-                        try { await conn.rollback(); } catch { /* best-effort */ }
-                        throw err;
-                    }
-                } finally {
-                    conn.release();
-                }
+                await this._runConnTransaction(conn, handle, 'delete-user-connection', () => deleteUserRows(conn, handle, '?'));
             }, { retries: this._retries.transient });
         } catch (err) {
             logEngineError(this.kind, 'delete-user', handle, err);
@@ -224,9 +259,8 @@ export class MysqlEngine {
             const query = async (sql, params) => (await conn.execute(sql, params))[0];
             const [identity] = await query('SELECT DATABASE() AS namespace, @@server_uuid AS server', []);
             if (!identity.namespace) throw new Error('No MySQL database selected');
-            const tables = await readExistingSqlTables(query, 'mysql');
+            const { tables, schemaVersion } = await readExistingSqlSchema(query, 'mysql');
             const users = await collectTargetRows(query, tables);
-            const schemaVersion = tables.some(table => table.name === 'chat_messages') ? 2 : 1;
             return { identity, users, schemaVersion };
         } finally {
             await conn.rollback().catch(() => {});
@@ -264,51 +298,118 @@ export class MysqlEngine {
 
         async function* generate() {
             const conn = await acquireWithTimeout(self._pool, self._acquireTimeoutMs);
+            let connectionErrored = false;
+            const onConnectionError = error => {
+                connectionErrored = true;
+                logEngineError(self.kind, 'dump-user-connection', handle, error);
+            };
+            conn.on('error', onConnectionError);
             try {
                 await conn.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
                 await conn.query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY');
                 const query = async (sql, params) => (await conn.execute(sql, params))[0];
                 if (existingOnly) {
-                    const tables = await readExistingSqlTables(query, 'mysql');
+                    const { tables } = await readExistingSqlSchema(query, 'mysql');
                     yield* dumpExistingSqlUser(query, tables, handle, 'mysql');
                     return;
                 }
                 for (const t of DUMP_TABLES) {
                     const colsCsv = t.cols.join(', ');
-                    const placeholders = t.cols.map(() => '?').join(', ');
-                    const sqlText = `INSERT INTO ${t.name} (${colsCsv}) VALUES (${placeholders})`;
-                    const rows = t.name === 'chat_messages' ? dumpSqlChatMessages(query, handle)
-                        : await query(`SELECT ${colsCsv} FROM ${t.name} WHERE handle=?`, [handle]);
+                    const sqlText = dumpInsertSql(t, DUMP_DIALECT.placeholder);
+                    const rows = t.name === 'chat_messages'
+                        ? dumpSqlChatMessages(query, handle)
+                        : await query('SELECT ' + colsCsv + ' FROM ' + t.name + ' WHERE handle=?', [handle]);
                     for await (const row of rows) {
                         const params = t.cols.map((c) => normalizeDumpValue(row[c]));
                         yield JSON.stringify({ sql: sqlText, params }) + '\n';
                     }
                 }
             } finally {
-                await conn.rollback().catch(() => {});
-                conn.release();
+                try { await conn.rollback(); } catch (error) {
+                    connectionErrored = true;
+                    logEngineError(self.kind, 'dump-user-rollback', handle, error);
+                }
+                conn.removeListener('error', onConnectionError);
+                if (connectionErrored) conn.destroy();
+                else conn.release();
             }
         }
 
         return Readable.from(generate());
     }
 
-    // Replay is single-use. Keep the delete and inserts in one transaction so
-    // a failed restore can be retried from a fresh stream without losing data.
+    /**
+     * mysql restore replaces the handle's rows with the incoming
+     * `{sql, params}` lines. The wipe and every insert run inside ONE
+     * transaction on one connection, so a malformed line, a failed insert or
+     * a stream error rolls back to the user's previous data.
+     *
+     * Only the connection acquire is retried: the dump stream is consumed
+     * once, so retrying the body would replay an already-drained stream and
+     * commit an empty restore.
+     * @param {string} handle
+     * @param {import('node:stream').Readable} stream
+     */
     async restoreUser(handle, stream) {
         await this._ensureSchema();
-        const conn = await acquireWithTimeout(this._pool, this._acquireTimeoutMs);
         try {
-            await conn.beginTransaction();
-            for (const table of USER_DELETE_TABLES) await conn.query(`DELETE FROM ${table} WHERE handle = ?`, [handle]);
-            await replayUserDump(stream, (sql, params) => conn.execute(sql, params));
-            await conn.commit();
+            const conn = await withRetry(
+                () => acquireWithTimeout(this._pool, this._acquireTimeoutMs),
+                { retries: this._retries.transient },
+            );
+            let modeRestored = false;
+            let began = false;
+            let failure;
+            let connectionErrored = false;
+            const onConnectionError = error => {
+                connectionErrored = true;
+                failure = error;
+                logEngineError(this.kind, 'restore-user-connection', handle, error);
+            };
+            conn.on('error', onConnectionError);
+            try {
+                // The dump holds uploaded values: strict mode makes a value
+                // that does not fit its column an error instead of a silent
+                // coercion, whatever the server's own sql_mode. The
+                // connection goes back to the pool with its mode unchanged,
+                // or is destroyed when that cannot be done.
+                const [[{ mode }]] = await conn.query('SELECT @@SESSION.sql_mode AS mode');
+                const strictMode = mode.split(',').includes('STRICT_ALL_TABLES') ? mode : [mode, 'STRICT_ALL_TABLES'].filter(Boolean).join(',');
+                await conn.query('SET SESSION sql_mode = ?', [strictMode]);
+                try {
+                    await conn.beginTransaction();
+                    began = true;
+                    await completeTransaction(async () => {
+                        await deleteUserRows(conn, handle, '?');
+                        // `execute` binds params server-side; `query` would splice
+                        // the uploaded values into the SQL text with client-side
+                        // escaping that does not follow the server's sql_mode.
+                        await replaySqlDump(stream, DUMP_DIALECT, handle, (sql, params) => conn.execute(sql, params));
+                    }, () => conn.commit(), () => conn.rollback());
+                } catch (err) {
+                    failure = err;
+                    throw err;
+                } finally {
+                    if (!connectionErrored && !(failure && (!began || failure instanceof TransactionOutcomeUnknownError))) {
+                        try {
+                            await conn.query('SET SESSION sql_mode = ?', [mode]);
+                            modeRestored = true;
+                        } catch (sqlModeErr) {
+                            logEngineError(this.kind, 'restore-user-sql-mode', handle, sqlModeErr);
+                        }
+                    }
+                }
+            } catch (err) {
+                failure = err;
+                throw err;
+            } finally {
+                conn.removeListener('error', onConnectionError);
+                if (modeRestored && !connectionErrored && !(failure && (!began || failure instanceof TransactionOutcomeUnknownError))) conn.release();
+                else conn.destroy();
+            }
         } catch (err) {
-            await conn.rollback().catch(() => {});
             logEngineError(this.kind, 'restore-user', handle, err);
             throw err;
-        } finally {
-            conn.release();
         }
     }
 }

@@ -11,6 +11,7 @@ import { enumTypes, SlashCommandEnumValue } from './slash-commands/SlashCommandE
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
 import { slashCommandReturnHelper } from './slash-commands/SlashCommandReturnHelper.js';
 import { isTrueBoolean } from './utils.js';
+import { resolveGeminiModelCapabilities, resolveOpenAIModelCapabilities } from './lib/provider-capabilities.js';
 
 /**
  * @typedef {object} ToolInvocation
@@ -41,6 +42,7 @@ import { isTrueBoolean } from './utils.js';
  * @property {function} [formatMessage] - A function to format the tool call message.
  * @property {function} [shouldRegister] - A function to determine if the tool should be registered.
  * @property {boolean} [stealth] - A tool call result will not be shown in the chat. No follow-up generation will be performed.
+ * @property {string|Array<string|number>} [streamingPreviewArgument] - Optional string argument name or path to preview live in chat while the tool call streams.
  */
 
 /**
@@ -162,6 +164,12 @@ class ToolDefinition {
     #stealth;
 
     /**
+     * Optional string argument name or path to stream as a live chat preview.
+     * @type {string|Array<string|number>|null}
+     */
+    #streamingPreviewArgument;
+
+    /**
      * Creates a new ToolDefinition.
      * @param {string} name A unique name for the tool.
      * @param {string} displayName A user-friendly display name for the tool.
@@ -171,8 +179,9 @@ class ToolDefinition {
      * @param {function} formatMessage A function that will be called to format the tool call toast.
      * @param {function} shouldRegister A function that will be called to determine if the tool should be registered.
      * @param {boolean} stealth A tool call result will not be shown in the chat. No follow-up generation will be performed.
+     * @param {string|Array<string|number>|null} [streamingPreviewArgument] Optional string argument name or path for streaming preview.
      */
-    constructor(name, displayName, description, parameters, action, formatMessage, shouldRegister, stealth) {
+    constructor(name, displayName, description, parameters, action, formatMessage, shouldRegister, stealth, streamingPreviewArgument = null) {
         this.#name = name;
         this.#displayName = displayName;
         this.#description = description;
@@ -181,6 +190,7 @@ class ToolDefinition {
         this.#formatMessage = formatMessage;
         this.#shouldRegister = shouldRegister;
         this.#stealth = stealth;
+        this.#streamingPreviewArgument = streamingPreviewArgument ?? null;
     }
 
     /**
@@ -224,12 +234,20 @@ class ToolDefinition {
             : true;
     }
 
+    get name() {
+        return this.#name;
+    }
+
     get displayName() {
         return this.#displayName;
     }
 
     get stealth() {
         return this.#stealth;
+    }
+
+    get streamingPreviewArgument() {
+        return this.#streamingPreviewArgument;
     }
 }
 
@@ -277,10 +295,27 @@ export class ToolManager {
     }
 
     /**
+     * Returns registered tools that declared a streaming preview argument.
+     * @returns {Array<{ name: string, streamingPreviewArgument: string|Array<string|number> }>}
+     */
+    static getStreamingPreviewTargets() {
+        const targets = [];
+        for (const tool of this.#tools.values()) {
+            if (tool.streamingPreviewArgument) {
+                targets.push({
+                    name: tool.name,
+                    streamingPreviewArgument: tool.streamingPreviewArgument,
+                });
+            }
+        }
+        return targets;
+    }
+
+    /**
      * Registers a new tool with the tool registry.
      * @param {ToolRegistration} tool The tool to register.
      */
-    static registerFunctionTool({ name, displayName, description, parameters, action, formatMessage, shouldRegister, stealth }) {
+    static registerFunctionTool({ name, displayName, description, parameters, action, formatMessage, shouldRegister, stealth, streamingPreviewArgument }) {
         // Convert WIP arguments
         if (typeof arguments[0] !== 'object') {
             [name, description, parameters, action] = arguments;
@@ -299,6 +334,7 @@ export class ToolManager {
             formatMessage,
             shouldRegister,
             stealth,
+            streamingPreviewArgument,
         );
         this.#tools.set(name, definition);
         console.log('[ToolManager] Registered function tool:', definition);
@@ -705,9 +741,21 @@ export class ToolManager {
             return false;
         }
 
-        // GPT-6 Astra supports tool calling only through the Responses API.
-        if ([chat_completion_sources.OPENAI, chat_completion_sources.AZURE_OPENAI].includes(settings.chat_completion_source)
-            && /^gpt-6-astra/.test(model)) {
+        const plainTextEnabled = Boolean(settings.function_calling_plain_text);
+
+        // OpenAI/Azure Chat Completions models whose native function tools require the Responses API
+        // (e.g. GPT-6 Astra, GPT-6.1 Sol) or lack native tool support (o1, gpt-5-chat-latest).
+        // Plain-text function calling does not send native `tools` upstream and remains usable.
+        if (!plainTextEnabled
+            && [chat_completion_sources.OPENAI, chat_completion_sources.AZURE_OPENAI].includes(settings.chat_completion_source)
+            && !resolveOpenAIModelCapabilities(model).chatCompletionsSupportsTools) {
+            return false;
+        }
+
+        // Gemini image-generation models and Gemma 3 do not support native function declarations.
+        if (!plainTextEnabled
+            && [chat_completion_sources.MAKERSUITE, chat_completion_sources.VERTEXAI].includes(settings.chat_completion_source)
+            && resolveGeminiModelCapabilities(model).functionCalling === 'unsupported') {
             return false;
         }
 
@@ -806,11 +854,14 @@ export class ToolManager {
      * @returns {any[]} Tool calls from the response data
      */
     static #getToolCallsFromData(data) {
-        const getRandomId = () => Math.random().toString(36).substring(2);
         const isClaudeToolCall = c => Array.isArray(c) ? c.filter(x => x).every(isClaudeToolCall) : c?.input && c?.name && c?.id;
-        const isGoogleToolCall = c => Array.isArray(c) ? c.filter(x => x).every(isGoogleToolCall) : c?.name && c?.args;
+        const isGoogleToolCall = c => Array.isArray(c) ? c.filter(x => x).every(isGoogleToolCall) : Boolean(typeof c?.name === 'string' && !c?.function && c?.input === undefined);
         const convertClaudeToolCall = c => ({ id: c.id, function: { name: c.name, arguments: c.input } });
-        const convertGoogleToolCall = (c, signature = null) => ({ id: typeof c.id === 'string' && c.id.length > 0 ? c.id : getRandomId(), function: { name: c.name, arguments: c.args }, signature });
+        const convertGoogleToolCall = (c, signature = null, index = 0) => ({
+            id: typeof c.id === 'string' && c.id.length > 0 ? c.id : `gemini_call_${index + 1}`,
+            function: { name: c.name, arguments: c.args !== undefined ? c.args : {} },
+            signature,
+        });
 
         // Parsed tool calls from streaming data
         if (Array.isArray(data) && data.length > 0 && Array.isArray(data[0])) {
@@ -819,7 +870,7 @@ export class ToolManager {
             }
 
             if (isGoogleToolCall(data[0])) {
-                return data[0].filter(x => x).map((c) => convertGoogleToolCall(c, c.thoughtSignature));
+                return data[0].filter(x => x).map((c, idx) => convertGoogleToolCall(c, c.thoughtSignature, idx));
             }
 
             if (typeof data[0]?.[0]?.tool_calls === 'object') {
@@ -829,29 +880,36 @@ export class ToolManager {
             return data[0];
         }
 
-        // Google AI Studio tool calls
-        if (Array.isArray(data?.responseContent?.parts)) {
-            return data.responseContent.parts.filter(p => p.functionCall).map(p => convertGoogleToolCall(p.functionCall, p.thoughtSignature));
-        }
-
-        // Parsed tool calls from non-streaming data
+        // Parsed tool calls from non-streaming data (including compat supersets)
         if (Array.isArray(data?.choices)) {
             // Find a choice with 0-index
-            const choice = data.choices.find(choice => choice.index === 0);
+            const choice = data.choices.find(choice => choice.index === 0) ?? data.choices[0];
 
-            if (choice && typeof choice.message === 'object' && Array.isArray(choice.message.tool_calls)) {
-                // Add OpenRouter signatures
-                if (Array.isArray(choice.message.reasoning_details)) {
-                    for (const toolCall of choice.message.tool_calls) {
-                        const reasoningDetail = choice.message.reasoning_details.find(rd => rd.id === toolCall.id);
-                        if (reasoningDetail && reasoningDetail.type === 'reasoning.encrypted' && reasoningDetail.data) {
-                            toolCall.signature = reasoningDetail.data;
+            if (choice && typeof choice.message === 'object') {
+                if (Array.isArray(choice.message.tool_calls)) {
+                    // Add OpenRouter signatures
+                    if (Array.isArray(choice.message.reasoning_details)) {
+                        for (const toolCall of choice.message.tool_calls) {
+                            const reasoningDetail = choice.message.reasoning_details.find(rd => rd.id === toolCall.id);
+                            if (reasoningDetail && reasoningDetail.type === 'reasoning.encrypted' && reasoningDetail.data) {
+                                toolCall.signature = reasoningDetail.data;
+                            }
                         }
                     }
-                }
 
-                return choice.message.tool_calls;
+                    return choice.message.tool_calls;
+                }
+                return [];
             }
+        }
+
+        // Google AI Studio tool calls (legacy responseContent or native candidates)
+        const geminiParts = Array.isArray(data?.responseContent?.parts)
+            ? data.responseContent.parts
+            : (Array.isArray(data?.candidates?.[0]?.content?.parts) ? data.candidates[0].content.parts : null);
+        if (geminiParts) {
+            return geminiParts.filter(p => p?.functionCall || p?.function_call)
+                .map((p, idx) => convertGoogleToolCall(p.functionCall || p.function_call, p.thoughtSignature, idx));
         }
 
         // Claude tool calls to OpenAI tool calls
@@ -914,6 +972,9 @@ export class ToolManager {
             toastr.clear(toast);
             console.log('[ToolManager] Function tool result:', result);
 
+            const extraContent = toolCall.extra_content && typeof toolCall.extra_content === 'object'
+                ? structuredClone(toolCall.extra_content)
+                : null;
             // Handle tool errors — still create an invocation so the LLM sees the failure
             if (toolResult instanceof Error) {
                 result.errors.push(toolResult);
@@ -927,7 +988,8 @@ export class ToolManager {
                         parameters: stringify(parameters),
                         result: toolResult.toString(),
                         error: true,
-                        signature: toolCall.signature || null,
+                        signature: toolCall.signature || toolCall.thoughtSignature || null,
+                        ...(extraContent ? { extra_content: extraContent } : {}),
                         reasoning: reasoningText || null,
                     });
                 }
@@ -947,7 +1009,8 @@ export class ToolManager {
                 parameters: stringify(parameters),
                 result: toolResult,
                 error: false,
-                signature: toolCall.signature || null,
+                signature: toolCall.signature || toolCall.thoughtSignature || null,
+                ...(extraContent ? { extra_content: extraContent } : {}),
                 reasoning: reasoningText || null,
             };
             result.invocations.push(invocation);

@@ -1,6 +1,5 @@
 import {
     abortStatusCheck,
-    ensureFullSettingsLoaded,
     eventSource,
     event_types,
     getRequestHeaders,
@@ -15,6 +14,7 @@ import {
     startStatusLoading,
     substituteParams,
 } from '../script.js';
+import { readPresetDocument } from './named-resource-read.js';
 import { deriveTemplatesFromChatTemplate } from './chat-templates.js';
 import { t } from './i18n.js';
 import { autoSelectInstructPreset, selectContextPreset, selectInstructPreset } from './instruct-mode.js';
@@ -27,6 +27,8 @@ import { power_user, registerDebugFunction } from './power-user.js';
 import { getActiveManualApiSamplers, loadApiSelectedSamplers, isSamplerManualPriorityEnabled } from './samplerSelect.js';
 import { SECRET_KEYS, writeSecret } from './secrets.js';
 import { getEventSourceStream } from './sse-stream.js';
+import { onLukerResponseMeta } from './ws-delivery.js';
+import { attachStreamingResponseMeta } from './lib/response-meta-subscription.js';
 import { getCurrentDreamGenModelTokenizer, getCurrentOpenRouterModelTokenizer, loadAphroditeModels, loadDreamGenModels, loadFeatherlessModels, loadGenericModels, loadInfermaticAIModels, loadLlamaCppModels, loadMancerModels, loadOllamaModels, loadOpenRouterModels, loadTabbyModels, loadTogetherAIModels, loadVllmModels, updateOpenRouterProvidersWarning } from './textgen-models.js';
 import { TOKENIZER_SUPPORTED_KEY, getEncodingTokenizerType, getTextTokens, getTokenizerBestMatch, tokenizers } from './tokenizers.js';
 import { AbortReason } from './util/AbortReason.js';
@@ -385,12 +387,53 @@ export function getTextGenServer(type = null) {
     }
 }
 
+let textGenPresetSelectionToken = 0;
+
+export async function ensureTextGenPresetHydrated(name, { signal } = {}) {
+    const presetName = String(name ?? '').trim();
+    if (!presetName) {
+        return null;
+    }
+    const existingIdx = Array.isArray(textgenerationwebui_preset_names)
+        ? textgenerationwebui_preset_names.indexOf(presetName)
+        : -1;
+    const existing = existingIdx !== -1 ? textgenerationwebui_presets?.[existingIdx] : null;
+    if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
+        return existing;
+    }
+
+    const fetched = await readPresetDocument('textgenerationwebui', presetName, { signal });
+    if (!fetched || typeof fetched !== 'object' || Array.isArray(fetched)) {
+        throw new Error(`TextGen preset "${presetName}" payload is not a JSON object`);
+    }
+    const idx = Array.isArray(textgenerationwebui_preset_names)
+        ? textgenerationwebui_preset_names.indexOf(presetName)
+        : -1;
+    if (idx !== -1) {
+        const current = textgenerationwebui_presets?.[idx];
+        if (!current || typeof current !== 'object' || Array.isArray(current)) {
+            textgenerationwebui_presets[idx] = fetched;
+        }
+        return textgenerationwebui_presets[idx];
+    }
+    return fetched;
+}
+
 async function selectPreset(name) {
+    const selectionToken = ++textGenPresetSelectionToken;
     let preset = textgenerationwebui_presets[textgenerationwebui_preset_names.indexOf(name)];
 
     if (!preset) {
-        await ensureFullSettingsLoaded();
-        preset = textgenerationwebui_presets[textgenerationwebui_preset_names.indexOf(name)];
+        try {
+            preset = await ensureTextGenPresetHydrated(name);
+        } catch (error) {
+            console.error(`Failed to load TextGen preset "${name}"`, error);
+            toastr.error(t`Failed to load preset.`);
+            return;
+        }
+        if (selectionToken !== textGenPresetSelectionToken) {
+            return;
+        }
     }
 
     if (!preset) {
@@ -753,7 +796,7 @@ async function getStatusTextgen() {
         power_user.chat_template_hash = '';
 
         // Determine instruct mode preset
-        const autoSelected = autoSelectInstructPreset(online_status);
+        const autoSelected = await autoSelectInstructPreset(online_status);
 
         const supportsTokenization = response.headers.get('x-supports-tokenization') === 'true';
         supportsTokenization ? sessionStorage.setItem(TOKENIZER_SUPPORTED_KEY, 'true') : sessionStorage.removeItem(TOKENIZER_SUPPORTED_KEY);
@@ -1317,7 +1360,7 @@ function setSettingByName(setting, value, trigger) {
  * @returns {Promise<(function(): AsyncGenerator<{swipes: [], text: string, toolCalls: [], logprobs: {token: string, topLogprobs: Candidate[]}|null}, void, *>)|*>}
  * @throws {Error} - If the response status is not OK, or from within the generator
  */
-export async function generateTextGenWithStreaming(generate_data, signal, { onLukerMeta = null } = {}) {
+export async function generateTextGenWithStreaming(generate_data, signal, { onLukerMeta = null, onLukerMetaDisposer = null } = {}) {
     generate_data.stream = true;
 
     const requestTimeoutMs = getRequestTimeoutMs();
@@ -1352,23 +1395,33 @@ export async function generateTextGenWithStreaming(generate_data, signal, { onLu
         },
     });
 
-    const generationId = response.headers.get('x-luker-generation-id');
-    if (generationId && typeof onLukerMeta === 'function') {
-        onLukerMeta({ generationId });
-    }
-    const persistedHeader = response.headers.get('x-luker-server-persisted');
-    if ((persistedHeader === '0' || persistedHeader === '1') && typeof onLukerMeta === 'function') {
-        onLukerMeta({ persisted: persistedHeader === '1' });
-    }
+    const { cleanup: cleanupLukerMeta, armAbortCleanup } = attachStreamingResponseMeta({
+        response,
+        expectedGenerationId: typeof generate_data?.luker_generation?.job_id === 'string'
+            ? generate_data.luker_generation.job_id
+            : '',
+        signal,
+        onLukerResponseMeta,
+        onLukerMeta,
+        onLukerMetaDisposer,
+    });
 
     if (!response.ok) {
+        cleanupLukerMeta();
         tryParseStreamingError(response, await response.text());
         throw new Error(`Got response status ${response.status}`);
     }
+    armAbortCleanup();
 
-    const eventStream = getEventSourceStream();
-    response.body.pipeThrough(eventStream);
-    const reader = eventStream.readable.getReader();
+    let reader;
+    try {
+        const eventStream = getEventSourceStream();
+        response.body.pipeThrough(eventStream);
+        reader = eventStream.readable.getReader();
+    } catch (error) {
+        cleanupLukerMeta();
+        throw error;
+    }
 
     return async function* streamData() {
         let text = '';
@@ -1377,48 +1430,41 @@ export async function generateTextGenWithStreaming(generate_data, signal, { onLu
         const swipes = [];
         const toolCalls = [];
         const state = { reasoning: '', finishReason: null };
-        while (true) {
-            const { done, value } = await reader.read();
-            if (done) return;
-            if (value.data === '[DONE]') continue;
+        try {
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) return;
+                if (value.data === '[DONE]') continue;
 
-            tryParseStreamingError(response, value.data);
+                tryParseStreamingError(response, value.data);
 
-            let data = JSON.parse(value.data);
-            if (data?.luker && typeof data.luker === 'object') {
-                if (typeof onLukerMeta === 'function') {
-                    if (typeof data.luker.generation_id === 'string' && data.luker.generation_id) {
-                        onLukerMeta({ generationId: data.luker.generation_id });
-                    }
-                    if (typeof data.luker.persisted === 'boolean') {
-                        onLukerMeta({ persisted: data.luker.persisted });
-                    }
+                let data = JSON.parse(value.data);
+
+                if (data?.choices?.[0]?.index > 0) {
+                    const swipeIndex = data.choices[0].index - 1;
+                    swipes[swipeIndex] = (swipes[swipeIndex] || '') + data.choices[0].text;
+                } else if (data?.index > 0) {
+                    // llama.cpp streaming swipe
+                    const swipeIndex = data.index - 1;
+                    swipes[swipeIndex] = (swipes[swipeIndex] || '') + data.content;
+                } else {
+                    const newText = data?.choices?.[0]?.text || data?.content || '';
+                    text += newText;
+                    logprobs = parseTextgenLogprobs(newText, data.choices?.[0]?.logprobs || data?.completion_probabilities);
+                    state.reasoning += data?.choices?.[0]?.reasoning ?? data?.choices?.[0]?.thinking ?? '';
                 }
-                continue;
-            }
 
-            if (data?.choices?.[0]?.index > 0) {
-                const swipeIndex = data.choices[0].index - 1;
-                swipes[swipeIndex] = (swipes[swipeIndex] || '') + data.choices[0].text;
-            } else if (data?.index > 0) {
-                // llama.cpp streaming swipe
-                const swipeIndex = data.index - 1;
-                swipes[swipeIndex] = (swipes[swipeIndex] || '') + data.content;
-            } else {
-                const newText = data?.choices?.[0]?.text || data?.content || '';
-                text += newText;
-                logprobs = parseTextgenLogprobs(newText, data.choices?.[0]?.logprobs || data?.completion_probabilities);
-                state.reasoning += data?.choices?.[0]?.reasoning ?? data?.choices?.[0]?.thinking ?? '';
-            }
+                // Textgen backends surface finish_reason on the terminal frame; keep the last
+                // non-null value seen so downstream auto-continue-on-truncated can consult it.
+                const rawFinish = data?.choices?.[0]?.finish_reason ?? data?.stop_reason ?? null;
+                if (rawFinish) {
+                    state.finishReason = String(rawFinish);
+                }
 
-            // Textgen backends surface finish_reason on the terminal frame; keep the last
-            // non-null value seen so downstream auto-continue-on-truncated can consult it.
-            const rawFinish = data?.choices?.[0]?.finish_reason ?? data?.stop_reason ?? null;
-            if (rawFinish) {
-                state.finishReason = String(rawFinish);
+                yield { text, swipes, logprobs, toolCalls, state };
             }
-
-            yield { text, swipes, logprobs, toolCalls, state };
+        } finally {
+            cleanupLukerMeta();
         }
     };
 }

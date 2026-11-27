@@ -1,6 +1,5 @@
 import {
     abortStatusCheck,
-    ensureFullSettingsLoaded,
     event_types,
     eventSource,
     getRequestHeaders,
@@ -12,8 +11,11 @@ import {
     startStatusLoading,
 } from '../script.js';
 import { MAX_CONTEXT_DEFAULT, MAX_RESPONSE_DEFAULT, power_user } from './power-user.js';
+import { readPresetDocument } from './named-resource-read.js';
 import { getTextTokens, tokenizers } from './tokenizers.js';
 import { getEventSourceStream } from './sse-stream.js';
+import { onLukerResponseMeta } from './ws-delivery.js';
+import { attachStreamingResponseMeta } from './lib/response-meta-subscription.js';
 import { hydrateIndexedPresetEntries } from './util/preset-hydration.js';
 import {
     getSortableDelay,
@@ -227,6 +229,32 @@ export function hydrateNovelPresetData(data = {}, options = {}) {
     });
     novelai_setting_names = hydrated.names;
     novelai_settings = hydrated.bodies;
+}
+
+export async function ensureNovelPresetHydrated(name, { signal } = {}) {
+    const presetName = String(name ?? '').trim();
+    if (!presetName) {
+        return null;
+    }
+    const existingIdx = novelai_setting_names?.[presetName];
+    const existing = Number.isInteger(existingIdx) ? novelai_settings?.[existingIdx] : null;
+    if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
+        return existing;
+    }
+
+    const fetched = await readPresetDocument('novel', presetName, { signal });
+    if (!fetched || typeof fetched !== 'object' || Array.isArray(fetched)) {
+        throw new Error(`NovelAI preset "${presetName}" payload is not a JSON object`);
+    }
+    const idx = novelai_setting_names?.[presetName];
+    if (Number.isInteger(idx)) {
+        const current = novelai_settings?.[idx];
+        if (!current || typeof current !== 'object' || Array.isArray(current)) {
+            novelai_settings[idx] = fetched;
+        }
+        return novelai_settings[idx];
+    }
+    return fetched;
 }
 
 export function loadNovelSettings(data, settings) {
@@ -752,7 +780,7 @@ function tryParseStreamingError(response, decoded) {
     }
 }
 
-export async function generateNovelWithStreaming(generate_data, signal, { onLukerMeta = null } = {}) {
+export async function generateNovelWithStreaming(generate_data, signal, { onLukerMeta = null, onLukerMetaDisposer = null } = {}) {
     generate_data.streaming = nai_settings.streaming_novel;
 
     const response = await withProfileRetry(async () => {
@@ -774,48 +802,51 @@ export async function generateNovelWithStreaming(generate_data, signal, { onLuke
         },
     });
 
-    const generationId = response.headers.get('x-luker-generation-id');
-    if (generationId && typeof onLukerMeta === 'function') {
-        onLukerMeta({ generationId });
-    }
-    const persistedHeader = response.headers.get('x-luker-server-persisted');
-    if ((persistedHeader === '0' || persistedHeader === '1') && typeof onLukerMeta === 'function') {
-        onLukerMeta({ persisted: persistedHeader === '1' });
-    }
+    const { cleanup: cleanupLukerMeta, armAbortCleanup } = attachStreamingResponseMeta({
+        response,
+        expectedGenerationId: typeof generate_data?.luker_generation?.job_id === 'string'
+            ? generate_data.luker_generation.job_id
+            : '',
+        signal,
+        onLukerResponseMeta,
+        onLukerMeta,
+        onLukerMetaDisposer,
+    });
 
     if (!response.ok) {
+        cleanupLukerMeta();
         tryParseStreamingError(response, await response.text());
         throw new Error(`Got response status ${response.status}`);
     }
-    const eventStream = getEventSourceStream();
-    response.body.pipeThrough(eventStream);
-    const reader = eventStream.readable.getReader();
+    armAbortCleanup();
+    let reader;
+    try {
+        const eventStream = getEventSourceStream();
+        response.body.pipeThrough(eventStream);
+        reader = eventStream.readable.getReader();
+    } catch (error) {
+        cleanupLukerMeta();
+        throw error;
+    }
 
     return async function* streamData() {
         let text = '';
-        while (true) {
-            const { done, value } = await reader.read();
-            if (done) return;
-            if (value.data === '[DONE]') continue;
+        try {
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) return;
+                if (value.data === '[DONE]') continue;
 
-            const data = JSON.parse(value.data);
-            if (data?.luker && typeof data.luker === 'object') {
-                if (typeof onLukerMeta === 'function') {
-                    if (typeof data.luker.generation_id === 'string' && data.luker.generation_id) {
-                        onLukerMeta({ generationId: data.luker.generation_id });
-                    }
-                    if (typeof data.luker.persisted === 'boolean') {
-                        onLukerMeta({ persisted: data.luker.persisted });
-                    }
+                const data = JSON.parse(value.data);
+
+                if (data.token) {
+                    text += data.token;
                 }
-                continue;
-            }
 
-            if (data.token) {
-                text += data.token;
+                yield { text, swipes: [], logprobs: parseNovelAILogprobs(data.logprobs), toolCalls: [], state: {} };
             }
-
-            yield { text, swipes: [], logprobs: parseNovelAILogprobs(data.logprobs), toolCalls: [], state: {} };
+        } finally {
+            cleanupLukerMeta();
         }
     };
 }
@@ -935,18 +966,27 @@ export function initNovelAISettings() {
     });
 
     $('#settings_preset_novel').on('change', async function () {
-        nai_settings.preset_settings_novel = $('#settings_preset_novel').find(':selected').text();
-        let preset = novelai_settings[novelai_setting_names[nai_settings.preset_settings_novel]];
+        const selectedName = $('#settings_preset_novel').find(':selected').text();
+        nai_settings.preset_settings_novel = selectedName;
+        let preset = novelai_settings[novelai_setting_names[selectedName]];
         if (!preset) {
-            await ensureFullSettingsLoaded();
-            preset = novelai_settings[novelai_setting_names[nai_settings.preset_settings_novel]];
+            try {
+                preset = await ensureNovelPresetHydrated(selectedName);
+            } catch (error) {
+                console.error(`Failed to load NovelAI preset "${selectedName}"`, error);
+                toastr.error(t`Failed to load preset.`);
+                return;
+            }
+            if ($('#settings_preset_novel').find(':selected').text() !== selectedName) {
+                return;
+            }
         }
         if (!preset) {
             return;
         }
         loadNovelPreset(preset);
         saveSettingsDebounced();
-        await eventSource.emit(event_types.PRESET_CHANGED, { apiId: 'novel', name: nai_settings.preset_settings_novel });
+        await eventSource.emit(event_types.PRESET_CHANGED, { apiId: 'novel', name: selectedName });
     });
 
     $('#streaming_novel').on('input', function () {

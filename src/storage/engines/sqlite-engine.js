@@ -5,11 +5,16 @@ import os from 'node:os';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
+import { pipeline } from 'node:stream/promises';
 import { SqliteTransaction } from './sqlite-engine-transaction.js';
 import { createSqlStorageInspection } from './sql-storage-inspector.js';
 import { DUMP_TABLES, collectTargetRows } from './sql-migration-target.js';
 import { CURRENT_SCHEMA_VERSION, initSchema } from './sqlite-schema.js';
 import { acquireReader } from '../../sync/in-progress-gate.js';
+import { RestoreDumpInvalidError } from '../errors.js';
+import { TransactionOutcomeUnknownError } from '../transaction-outcome.js';
+
+import { USER_TABLES } from './user-tables.js';
 
 const SQLITE_FILENAME = 'luker-storage.sqlite';
 
@@ -28,6 +33,200 @@ async function fileRevision(file) {
     } catch (error) {
         if (error.code === 'ENOENT') return null;
         throw error;
+    }
+}
+
+const SQLITE_HEADER = Buffer.from('SQLite format 3\0', 'latin1');
+
+const SQLITE_PAYLOAD_ERROR_PREFIXES = Object.freeze([
+    'SQLITE_NOTADB',
+    'SQLITE_CORRUPT',
+    'SQLITE_FORMAT',
+    'SQLITE_CONSTRAINT',
+    'SQLITE_MISMATCH',
+    'SQLITE_ERROR',
+    'SQLITE_RANGE',
+    'SQLITE_SCHEMA',
+]);
+
+const SQLITE_USER_TABLES = Object.freeze([...USER_TABLES, 'chat_messages']);
+export { SQLITE_USER_TABLES };
+
+function isSqlitePayloadError(err) {
+    if (err instanceof RestoreDumpInvalidError) return true;
+    const code = String(err?.code || '');
+    return SQLITE_PAYLOAD_ERROR_PREFIXES.some(prefix => code === prefix || code.startsWith(`${prefix}_`));
+}
+
+function quoteSqliteIdent(ident) {
+    return `"${String(ident).replace(/"/g, '""')}"`;
+}
+
+function validateRequiredColumns(db, expectedDb, table, { version, pendingAddedCols }) {
+    const expectedCols = expectedDb.pragma(`table_xinfo(${quoteSqliteIdent(table)})`);
+    const actualCols = db.pragma(`table_xinfo(${quoteSqliteIdent(table)})`);
+    const actualNames = new Set(actualCols.map(c => c.name));
+
+    const missingColumns = expectedCols.filter(c => !actualNames.has(c.name));
+    if (missingColumns.length > 0) {
+        throw new RestoreDumpInvalidError(`not a Luker SQLite database: missing columns in ${table}: ${missingColumns.map(c => c.name).join(', ')}`);
+    }
+
+    if (version < CURRENT_SCHEMA_VERSION) {
+        const pendingCols = pendingAddedCols.get(table);
+        if (pendingCols) {
+            for (const col of pendingCols) {
+                if (actualNames.has(col)) {
+                    throw new RestoreDumpInvalidError(`SQLite schema version ${version} already contains migrated column ${table}.${col}`);
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Rejects a restore payload that is not a readable, schema-compatible Luker
+ * SQLite database: checks the file header, opens read-only, runs
+ * `PRAGMA integrity_check`, rejects unsupported schema versions, triggers,
+ * views, or virtual tables, verifies required user tables/columns and
+ * `PRAGMA foreign_key_check`.
+ *
+ * An engine dump is a `db.backup` copy and stays in WAL mode, so the
+ * read-only open creates `-wal`/`-shm` files it cannot remove on close; the
+ * ones this check created are removed afterwards.
+ * @param {string} filePath
+ */
+export async function assertValidSqliteFile(filePath) {
+    const header = Buffer.alloc(SQLITE_HEADER.length);
+    const fh = await fsPromises.open(filePath, 'r');
+    let bytesRead;
+    try {
+        ({ bytesRead } = await fh.read(header, 0, header.length, 0));
+    } finally {
+        await fh.close();
+    }
+    if (bytesRead !== header.length || !header.equals(SQLITE_HEADER)) {
+        throw new RestoreDumpInvalidError('not a SQLite database file');
+    }
+    const sidecars = [`${filePath}-wal`, `${filePath}-shm`].filter((p) => !fs.existsSync(p));
+    let db;
+    let cleanupError = null;
+    try {
+        db = new Database(filePath, { readonly: true, fileMustExist: true });
+        const rows = db.pragma('integrity_check');
+        const ok = rows.length === 1 && rows[0].integrity_check === 'ok';
+        if (!ok) {
+            throw new RestoreDumpInvalidError(`SQLite integrity check failed: ${rows.map(r => r.integrity_check).join('; ')}`);
+        }
+        const version = db.pragma('user_version', { simple: true });
+        if (!Number.isInteger(version) || version < 0 || version > CURRENT_SCHEMA_VERSION) {
+            throw new RestoreDumpInvalidError(`unsupported SQLite schema version ${version}`);
+        }
+        if (db.prepare('SELECT name FROM sqlite_master WHERE type = ?').get('trigger')) {
+            throw new RestoreDumpInvalidError('SQLite restore payload contains unsupported triggers');
+        }
+        if (db.prepare('SELECT name FROM sqlite_master WHERE type = ?').get('view')) {
+            throw new RestoreDumpInvalidError('SQLite restore payload contains unsupported views');
+        }
+        const tableObjects = db.prepare('SELECT name, sql FROM sqlite_master WHERE type = \'table\'').all();
+        for (const tbl of tableObjects) {
+            if (/^CREATE\s+VIRTUAL\s+TABLE\b/i.test(String(tbl.sql || ''))) {
+                throw new RestoreDumpInvalidError(`SQLite restore payload contains unsupported virtual table ${tbl.name}`);
+            }
+        }
+        const present = new Set(tableObjects.map((r) => r.name));
+        const hasMessageRows = present.has('chat_messages');
+        const hasWorldRevision = db.pragma('table_xinfo(worlds)').some(column => column.name === 'revision');
+        if ((version < 2 && (hasMessageRows || hasWorldRevision))
+            || (version === 2 && !hasMessageRows && !hasWorldRevision)
+            || (version === CURRENT_SCHEMA_VERSION && (!hasMessageRows || !hasWorldRevision))) {
+            throw new RestoreDumpInvalidError(`SQLite schema version ${version} does not match the database layout`);
+        }
+        const userTables = hasMessageRows ? SQLITE_USER_TABLES : USER_TABLES;
+        const missing = userTables.filter((t) => !present.has(t));
+        if (missing.length > 0) {
+            throw new RestoreDumpInvalidError(`not a Luker SQLite database: missing tables ${missing.join(', ')}`);
+        }
+
+        const expectedDb = new Database(':memory:');
+        const expectedLatestDb = new Database(':memory:');
+        try {
+            initSchema(expectedDb, { targetVersion: 1 });
+            initSchema(expectedLatestDb);
+            for (const table of userTables) {
+                const isUpgraded = table === 'worlds' ? hasWorldRevision : hasMessageRows;
+                const baseline = isUpgraded ? expectedLatestDb : expectedDb;
+                const pragma = `table_xinfo(${quoteSqliteIdent(table)})`;
+                const names = new Set(baseline.pragma(pragma).map(column => column.name));
+                const added = new Set(expectedLatestDb.pragma(pragma).map(column => column.name).filter(name => !names.has(name)));
+                validateRequiredColumns(db, baseline, table, { version, pendingAddedCols: new Map([[table, added]]) });
+            }
+            const fkViolations = db.pragma('foreign_key_check');
+            if (fkViolations.length > 0) {
+                throw new RestoreDumpInvalidError(`SQLite foreign key integrity check failed (${fkViolations.length} violation(s))`);
+            }
+        } finally {
+            expectedLatestDb.close();
+            expectedDb.close();
+        }
+    } catch (err) {
+        throw isSqlitePayloadError(err)
+            ? (err instanceof RestoreDumpInvalidError ? err : new RestoreDumpInvalidError(err.message))
+            : err;
+    } finally {
+        db?.close();
+        for (const sidecar of sidecars) {
+            try {
+                await fsPromises.rm(sidecar, { force: true });
+            } catch (err) {
+                cleanupError ??= err;
+            }
+        }
+    }
+    if (cleanupError) {
+        throw cleanupError;
+    }
+}
+
+/**
+ * Sets the `handle` column of every user-data row in a restore payload to
+ * `handle`: an engine dump is a copy of the source account's database, so its
+ * rows still carry the source account's handle. Switches the file to
+ * rollback-journal mode first so closing it leaves no `-wal`/`-shm` files;
+ * the engine turns WAL back on when it opens the file. Foreign keys are off
+ * during the rewrite because `chat_states` references `chats` by handle and
+ * both are rewritten together, then verified with `PRAGMA foreign_key_check`.
+ * @param {string} filePath
+ * @param {string} handle
+ */
+export function rewriteSqliteHandle(filePath, handle) {
+    const db = new Database(filePath, { fileMustExist: true });
+    try {
+        db.pragma('journal_mode = DELETE');
+        db.pragma('foreign_keys = OFF');
+        initSchema(db);
+        db.transaction(() => {
+            for (const table of SQLITE_USER_TABLES) {
+                db.prepare(`UPDATE ${table} SET handle = ?`).run(handle);
+            }
+            // Restoring data does not restore an earlier cleanup's ownership.
+            db.prepare('UPDATE worlds SET revision = NULL').run();
+        })();
+        db.pragma('foreign_keys = ON');
+        const fkViolations = db.pragma('foreign_key_check');
+        if (fkViolations.length > 0) {
+            throw new RestoreDumpInvalidError(`SQLite foreign key check failed after handle rewrite (${fkViolations.length} violation(s))`);
+        }
+    } catch (err) {
+        // A payload holding rows of several accounts collides on the primary
+        // key once they share one handle. Operational errors propagate as-is.
+        if (err instanceof RestoreDumpInvalidError) throw err;
+        if (isSqlitePayloadError(err)) {
+            throw new RestoreDumpInvalidError(err.message);
+        }
+        throw err;
+    } finally {
+        db.close();
     }
 }
 
@@ -57,10 +256,15 @@ export class SqliteEngine {
         fs.mkdirSync(root, { recursive: true });
         const dbPath = path.join(root, 'luker-storage.sqlite');
         const db = new Database(dbPath);
-        db.pragma('journal_mode = WAL');
-        db.pragma('synchronous = NORMAL');
-        db.pragma('foreign_keys = ON');
-        initSchema(db);
+        try {
+            db.pragma('journal_mode = WAL');
+            db.pragma('synchronous = NORMAL');
+            db.pragma('foreign_keys = ON');
+            initSchema(db);
+        } catch (error) {
+            db.close();
+            throw error;
+        }
         this._dbs.set(handle, db);
         return db;
     }
@@ -122,9 +326,9 @@ export class SqliteEngine {
             const db = existing ?? new Database(dbPath, { readonly: true, fileMustExist: true });
             try {
                 const version = db.pragma('user_version', { simple: true });
-                if (version !== 1 && version !== CURRENT_SCHEMA_VERSION) throw new Error(`Unsupported SQLite schema version ${version}`);
+                if (version < 1 || version > CURRENT_SCHEMA_VERSION) throw new Error(`Unsupported SQLite schema version ${version}`);
                 const query = (sql, args) => db.prepare(sql).all(...args);
-                return await inspect(createSqlStorageInspection(query, 'sqlite', { legacySchema: version === 1 }));
+                return await inspect(createSqlStorageInspection(query, 'sqlite', { legacySchema: !db.prepare('SELECT 1 FROM sqlite_schema WHERE type=? AND name=?').get('table', 'chat_messages') }));
             } finally {
                 if (!existing) db.close();
             }
@@ -138,9 +342,10 @@ export class SqliteEngine {
         const db = existing ?? new Database(databasePath, { readonly: true, fileMustExist: true });
         try {
             const version = db.pragma('user_version', { simple: true });
-            if (version === 1) return db.prepare('SELECT count(*) AS count FROM chats').get().count;
-            if (version !== CURRENT_SCHEMA_VERSION) throw new Error(`Unsupported SQLite schema version ${version}`);
-            return db.prepare('SELECT count(*) AS count FROM chats WHERE message_storage=0').get().count;
+            if (version < 1 || version > CURRENT_SCHEMA_VERSION) throw new Error(`Unsupported SQLite schema version ${version}`);
+            const hasMessageRows = db.prepare('SELECT 1 FROM sqlite_schema WHERE type=? AND name=?').get('table', 'chat_messages');
+            const query = hasMessageRows ? 'SELECT count(*) AS count FROM chats WHERE message_storage=0' : 'SELECT count(*) AS count FROM chats';
+            return db.prepare(query).get().count;
         } finally {
             if (!existing) db.close();
         }
@@ -281,46 +486,64 @@ export class SqliteEngine {
 
     /**
      * sqlite restore writes the incoming bytes into
-     * `dirs.root/luker-storage.sqlite`. Closes + evicts the cached `Database`
-     * handle first so the rename doesn't race an open handle (Windows refuses
-     * to replace open files; *nix would leave readers on a dangling inode).
-     * Writes to a temp file first then `fs.rename`s atomically over the final
-     * path — a partial write or a crash mid-stream leaves the previous DB
-     * intact. The next `_dbFor(handle)` call re-opens the new file and runs
-     * `initSchema` to bring any older dump schema forward.
+     * `dirs.root/luker-storage.sqlite`. Writes to a temp file first,
+     * validates it with `assertValidSqliteFile`, moves its rows onto `handle`
+     * with `rewriteSqliteHandle`, then `fs.rename`s it
+     * atomically over the final path — a partial write, a crash mid-stream or
+     * an invalid payload leaves the previous DB intact. The cached
+     * `Database` handle is closed + evicted only after validation, right
+     * before the rename (Windows refuses to replace open files; *nix would
+     * leave readers on a dangling inode). The next `_dbFor(handle)` call
+     * re-opens the new file and runs `initSchema` to bring any older dump
+     * schema forward.
      * @param {string} handle
      * @param {import('node:stream').Readable} stream
      */
     async restoreUser(handle, stream) {
-        await this._withoutChatBackups(handle, () => this._restoreUser(handle, stream));
-    }
-
-    async _restoreUser(handle, stream) {
-        const existing = this._dbs.get(handle);
-        if (existing) {
-            try { existing.close(); } catch { /* best-effort */ }
-            this._dbs.delete(handle);
-            this._txTail.delete(handle);
-        }
         const dirs = this._directoriesByHandle(handle);
         const finalPath = path.join(dirs.root, 'luker-storage.sqlite');
-        const tmpPath = path.join(os.tmpdir(), `luker-restore-${randomBytes(8).toString('hex')}.sqlite`);
-        try {
-            await new Promise((resolve, reject) => {
-                const write = fs.createWriteStream(tmpPath);
-                stream.on('error', reject);
-                write.on('error', reject);
-                write.on('finish', resolve);
-                stream.pipe(write);
-            });
-            // Ensure the parent dir exists — restore can run before any other
-            // write has materialized the per-user directory.
-            await fsPromises.mkdir(dirs.root, { recursive: true });
-            await fsPromises.rename(tmpPath, finalPath);
-        } catch (err) {
-            await fsPromises.rm(tmpPath, { force: true }).catch(() => { /* best-effort */ });
-            throw err;
-        }
+        // Rename must stay on the destination volume for atomic replacement.
+        const tmpPath = path.join(dirs.root, `luker-restore-${randomBytes(8).toString('hex')}.sqlite`);
+        // Serialize the restore synchronously on _txTail so in-flight transactions
+        // finish before we touch the DB, and transactions queued after restoreUser()
+        // cannot sneak in ahead of the swap and lose committed writes.
+        await this._enqueue(handle, () => this._withoutChatBackups(handle, async () => {
+            try {
+                // Ensure the parent dir exists — restore can run before any other
+                // write has materialized the per-user directory.
+                await fsPromises.mkdir(dirs.root, { recursive: true });
+                await pipeline(stream, fs.createWriteStream(tmpPath, { flags: 'wx' }));
+                await assertValidSqliteFile(tmpPath);
+                rewriteSqliteHandle(tmpPath, handle);
+                const existing = this._dbs.get(handle);
+                if (existing) {
+                    try {
+                        if (existing.open !== false) existing.close();
+                    } catch (closeErr) {
+                        throw new Error(
+                            `Failed to close existing SQLite database for handle "${handle}" before restore: ${closeErr?.message || closeErr}`,
+                            { cause: closeErr },
+                        );
+                    }
+                    this._dbs.delete(handle);
+                }
+                // Drop any leftover WAL/SHM sidecars from the replaced DB before
+                // swapping the main file so stale frames never replay onto the
+                // restored database.
+                await Promise.all([
+                    fsPromises.rm(`${finalPath}-wal`, { force: true }),
+                    fsPromises.rm(`${finalPath}-shm`, { force: true }),
+                ]);
+                await fsPromises.rename(tmpPath, finalPath);
+            } catch (err) {
+                try {
+                    await fsPromises.rm(tmpPath, { force: true });
+                } catch (cleanupErr) {
+                    console.error('Failed to remove temporary sqlite restore file:', tmpPath, cleanupErr);
+                }
+                throw err;
+            }
+        }));
     }
 
     _enqueue(handle, fn) {
@@ -328,7 +551,11 @@ export class SqliteEngine {
         // BEGIN IMMEDIATE while its own worker is holding the database lock.
         const prev = this._txTail.get(handle) || Promise.resolve();
         const run = prev.then(fn);
-        this._txTail.set(handle, run.catch(() => {}));
+        const tail = run.catch(() => {});
+        this._txTail.set(handle, tail);
+        void tail.then(() => {
+            if (this._txTail.get(handle) === tail) this._txTail.delete(handle);
+        });
         return run;
     }
 
@@ -344,7 +571,33 @@ export class SqliteEngine {
                 db.exec('COMMIT');
                 return result;
             } catch (err) {
-                try { db.exec('ROLLBACK'); } catch { /* engine may already have rolled back */ }
+                if (db.inTransaction !== false) {
+                    try {
+                        db.exec('ROLLBACK');
+                    } catch (rollbackErr) {
+                        // Connection may remain wedged in an open transaction; evict and
+                        // close it so subsequent transactions open a fresh handle.
+                        if (this._dbs.get(handle) === db) {
+                            this._dbs.delete(handle);
+                        }
+                        try {
+                            if (db.open !== false) db.close();
+                        } catch (closeErr) {
+                            console.error(`Failed to close wedged SQLite database for handle "${handle}" after ROLLBACK failure:`, closeErr);
+                        }
+                        throw new TransactionOutcomeUnknownError('ROLLBACK', err, rollbackErr);
+                    }
+                    if (db.inTransaction === true) {
+                        if (this._dbs.get(handle) === db) {
+                            this._dbs.delete(handle);
+                        }
+                        try {
+                            if (db.open !== false) db.close();
+                        } catch (closeErr) {
+                            console.error(`Failed to close SQLite database still in transaction for handle "${handle}":`, closeErr);
+                        }
+                    }
+                }
                 throw err;
             }
         });

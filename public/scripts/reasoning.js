@@ -18,6 +18,7 @@ import { textgen_types, textgenerationwebui_settings } from './textgen-settings.
 import { applyStreamFadeIn } from './util/stream-fadein.js';
 import { patchMessageContent, setMessageContent } from './util/message-content.js';
 import { copyText, escapeRegex, isFalseBoolean, isTrueBoolean, setDatasetProperty, stringToRange, trimSpaces } from './utils.js';
+import { isSummaryResourceEntry, readPresetDocument } from './named-resource-read.js';
 
 /**
  * @typedef {object} ReasoningTemplate
@@ -31,6 +32,7 @@ import { copyText, escapeRegex, isFalseBoolean, isTrueBoolean, setDatasetPropert
  * @type {ReasoningTemplate[]} List of reasoning templates
  */
 export const reasoning_templates = [];
+let reasoningSelectionToken = 0;
 
 export const DEFAULT_REASONING_TEMPLATE = 'Think XML';
 
@@ -148,12 +150,51 @@ export function extractReasoningFromData(data, {
                         ?? data?.choices?.[0]?.message?.reasoning_content
                         ?? '';
                 case chat_completion_sources.MAKERSUITE:
-                case chat_completion_sources.VERTEXAI:
-                    return data?.responseContent?.parts?.filter(part => part.thought)?.map(part => part.text)?.join('\n\n') ?? '';
-                case chat_completion_sources.CLAUDE:
-                    return data?.content?.filter(part => part.type === 'thinking')?.map(part => part.thinking)?.join('\n\n') ?? '';
+                case chat_completion_sources.VERTEXAI: {
+                    const hasChoices = Array.isArray(data?.choices)
+                        && data.choices.length > 0
+                        && data.choices[0]?.message
+                        && typeof data.choices[0].message === 'object';
+                    if (hasChoices) {
+                        return data.choices[0].message.reasoning_content
+                            ?? data.choices[0].message.reasoning
+                            ?? '';
+                    }
+                    return data?.responseContent?.parts?.filter(part => part.thought)?.map(part => part.text)?.join('\n\n')
+                        ?? data?.candidates?.[0]?.content?.parts?.filter(part => part.thought)?.map(part => part.text)?.join('\n\n')
+                        ?? '';
+                }
+                case chat_completion_sources.CLAUDE: {
+                    const hasChoices = Array.isArray(data?.choices)
+                        && data.choices.length > 0
+                        && data.choices[0]?.message
+                        && typeof data.choices[0].message === 'object';
+                    if (hasChoices) {
+                        return data.choices[0].message.reasoning_content
+                            ?? data.choices[0].message.reasoning
+                            ?? '';
+                    }
+                    return data?.content?.filter(part => part.type === 'thinking')?.map(part => part.thinking)?.join('\n\n')
+                        ?? '';
+                }
                 case chat_completion_sources.MISTRALAI:
-                    return data?.choices?.[0]?.message?.content?.[0]?.thinking?.map(part => part.text)?.filter(x => x)?.join('\n\n') ?? '';
+                    return data?.choices?.[0]?.message?.reasoning_content
+                        ?? data?.choices?.[0]?.message?.content?.[0]?.thinking?.map(part => part.text)?.filter(x => x)?.join('\n\n')
+                        ?? '';
+                case chat_completion_sources.COHERE: {
+                    const normalized = data?.choices?.[0]?.message?.reasoning_content
+                        ?? data?.choices?.[0]?.message?.reasoning;
+                    if (typeof normalized === 'string' && normalized) return normalized;
+                    if (Array.isArray(data?.message?.content)) {
+                        const thinking = data.message.content
+                            .filter(part => part?.type === 'thinking' && typeof part.thinking === 'string')
+                            .map(part => part.thinking)
+                            .join('\n\n');
+                        if (thinking) return thinking;
+                    }
+                    return '';
+                }
+                case chat_completion_sources.MINIMAX:
                 case chat_completion_sources.AIMLAPI:
                 case chat_completion_sources.POLLINATIONS:
                 case chat_completion_sources.MOONSHOT:
@@ -199,7 +240,7 @@ export function extractReasoningBlocksFromData(data, {
     const source = chatCompletionSource ?? oai_settings.chat_completion_source;
 
     if (source === chat_completion_sources.CLAUDE) {
-        // Server-side normalizeClaudeResponseToOAI copies thinking / redacted_thinking blocks
+        // The shared protocol parser copies thinking / redacted_thinking blocks
         // into choices[0].message.reasoning_blocks so we can retrieve them without touching
         // the raw Claude content array.
         const messageBlocks = data?.choices?.[0]?.message?.reasoning_blocks;
@@ -288,16 +329,84 @@ export function extractReasoningSignatureFromData(data, {
         }
     }
 
-    // Direct Gemini format: Extract from responseContent.parts if available (only text parts)
-    if (isGemini && Array.isArray(data?.responseContent?.parts)) {
-        data.responseContent.parts.forEach((part) => {
-            if (part.thoughtSignature && typeof part.text === 'string') {
-                return part.thoughtSignature;
+    // Direct Gemini format: extract from responseContent.parts or native candidates[0].content.parts
+    if (isGemini) {
+        const parts = Array.isArray(data?.responseContent?.parts)
+            ? data.responseContent.parts
+            : (Array.isArray(data?.candidates?.[0]?.content?.parts) ? data.candidates[0].content.parts : null);
+        if (parts) {
+            let fallbackSig = null;
+            for (const part of parts) {
+                if (!part || typeof part.thoughtSignature !== 'string' || !part.thoughtSignature) {
+                    continue;
+                }
+                if (typeof part.text === 'string') {
+                    return part.thoughtSignature;
+                }
+                if (!fallbackSig) {
+                    fallbackSig = part.thoughtSignature;
+                }
             }
-        });
+            if (fallbackSig) {
+                return fallbackSig;
+            }
+        }
+        const msgSig = data?.choices?.[0]?.message?.signature;
+        if (typeof msgSig === 'string' && msgSig) {
+            return msgSig;
+        }
     }
 
     return null;
+}
+
+/**
+ * Extracts ordered provider-native turn envelopes from a non-streaming response
+ * so multi-turn replay can echo exact block/part/item sequences verbatim.
+ * @param {object} data Response data
+ * @param {object} [options] Optional overrides
+ * @param {string|null} [options.mainApi] Override for main API
+ * @param {string|null} [options.chatCompletionSource] Override for chat completion source
+ * @returns {{ nativeParts: object[]|null, nativeContentBlocks: object[]|null, responsesOutputItems: object[]|null }}
+ */
+export function extractNativeTurnFromData(data, {
+    mainApi = null,
+    chatCompletionSource = null,
+} = {}) {
+    const empty = { nativeParts: null, nativeContentBlocks: null, responsesOutputItems: null };
+    if ((mainApi ?? main_api) !== 'openai' || !data || typeof data !== 'object') {
+        return empty;
+    }
+
+    const source = chatCompletionSource ?? oai_settings.chat_completion_source;
+    const msg = data?.choices?.[0]?.message;
+
+    if (source === chat_completion_sources.MAKERSUITE || source === chat_completion_sources.VERTEXAI) {
+        const parts = Array.isArray(msg?.native_parts) && msg.native_parts.length > 0
+            ? msg.native_parts
+            : (Array.isArray(data?.responseContent?.parts) && data.responseContent.parts.length > 0
+                ? data.responseContent.parts
+                : (Array.isArray(data?.candidates?.[0]?.content?.parts) && data.candidates[0].content.parts.length > 0
+                    ? data.candidates[0].content.parts
+                    : null));
+        return { ...empty, nativeParts: parts ? structuredClone(parts) : null };
+    }
+
+    if (source === chat_completion_sources.CLAUDE) {
+        const blocks = Array.isArray(msg?.native_content_blocks) && msg.native_content_blocks.length > 0
+            ? msg.native_content_blocks
+            : (Array.isArray(data?.content) && data.content.length > 0 ? data.content : null);
+        return { ...empty, nativeContentBlocks: blocks ? structuredClone(blocks) : null };
+    }
+
+    if (source === chat_completion_sources.OPENAI_RESPONSES) {
+        const items = Array.isArray(msg?.responses_output_items) && msg.responses_output_items.length > 0
+            ? msg.responses_output_items
+            : (Array.isArray(data?.output) && data.output.length > 0 ? data.output : null);
+        return { ...empty, responsesOutputItems: items ? structuredClone(items) : null };
+    }
+
+    return empty;
 }
 
 /**
@@ -939,10 +1048,34 @@ function loadReasoningSettings() {
     $('#chat').attr('data-show-hidden-reasoning', power_user.reasoning.show_hidden ? 'true' : null);
 
     UI.$select.on('change', async function () {
+        const selectionToken = ++reasoningSelectionToken;
         const name = String($(this).val());
-        const template = reasoning_templates.find(p => p.name === name);
+        let template = reasoning_templates.find(p => p.name === name);
         if (!template) {
             return;
+        }
+        if (isSummaryResourceEntry(template)) {
+            try {
+                const fetched = await readPresetDocument('reasoning', name);
+                if (selectionToken !== reasoningSelectionToken) {
+                    return;
+                }
+                if (!fetched || typeof fetched !== 'object' || Array.isArray(fetched)) {
+                    throw new Error(`Reasoning template "${name}" payload is not a JSON object`);
+                }
+                const stamped = typeof fetched.name === 'string' && fetched.name
+                    ? fetched
+                    : { ...fetched, name };
+                const idx = reasoning_templates.findIndex(p => p.name === name);
+                if (idx !== -1) {
+                    reasoning_templates[idx] = stamped;
+                }
+                template = stamped;
+            } catch (error) {
+                console.error(`Failed to load reasoning template "${name}"`, error);
+                toastr.error(t`Failed to load template.`);
+                return;
+            }
         }
 
         UI.$prefix.val(template.prefix);

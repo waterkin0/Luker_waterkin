@@ -51,9 +51,9 @@ Skill proposals appear alongside preset edits for approval. Focused tweaks, requ
 
 You can also name an extraction yourself, reuse an installed skill, or inspect, rename, move, and delete one. Attaching a skill to a sub-agent's visible list happens in [Orchestration AI iteration](/features/orchestrator/iteration-studio#authoring-skills-via-iter-studio).
 
-After deriving an `-orchestrator` preset, use **Extensions → Completion Preset Assistant → Bundle skills with this preset** to open the [skill manager](/features/skills/management) with multi-select enabled and pack selected skills into the preset for export.
+After deriving an `-orchestrator` preset, use **Extensions → Completion Preset Assistant → Bundle skills with this preset** to open the [skill manager](/features/skills/management) filtered to the active preset's scope so you can inspect or add skills bundled on export.
 
-## Related features
+## Related Features
 
 - [Workbench](/features/workbench) — unified workspace, AI iteration, and change history
 - [Preset Decoupling](/improvements/preset-decoupling) — how connection settings and presets are separated

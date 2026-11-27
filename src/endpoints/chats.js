@@ -12,6 +12,7 @@ import _ from 'lodash';
 import validateAvatarUrlMiddleware from '../middleware/validateFileName.js';
 import { acknowledgeGenerationJobsForPersistTarget, acknowledgeGenerationJobsForRequest } from './backends/luker-generation.js';
 import {
+    createDrainingThrottle,
     getConfigValue,
     humanizedDateTime,
     tryParse,
@@ -118,53 +119,35 @@ async function backupChat(directory, name, data, backupPrefix = CHAT_BACKUPS_PRE
     }
 }
 
-/**
- * @type {Map<string, { fn: typeof backupChat | import('lodash').DebouncedFunc<typeof backupChat>, interval: number }>}
- */
 const backupFunctions = new Map();
-const rowBackupFunctions = new Map();
 const pendingRowBackups = new Map();
 let rowBackupDrain = null;
 
-/**
- * Gets a backup function for a user and chat.
- * Throttling is keyed per user and chat so that rapid saves in one chat cannot
- * swallow the throttled backup of another chat saved in the same window.
- * Rebuilds the wrapper when `backups.chat.throttleInterval` changes at runtime.
- * @param {string} handle User handle
- * @param {string} name The name of the chat, as passed to backupChat
- * @returns {typeof backupChat} Backup function
- */
-function getBackupFunction(handle, name) {
-    return getThrottledBackup(backupFunctions, `${handle} ${name}`, backupChat);
-}
-
-function getThrottledBackup(functions, key, schedule) {
+function getBackupFunction(handle, name, directory, schedule = backupChat) {
+    let functions = backupFunctions.get(directory);
+    if (!functions) backupFunctions.set(directory, functions = new Map());
+    const key = JSON.stringify([handle, name]);
     const existing = functions.get(key);
     if (!isChatBackupEnabled()) {
-        if (existing && typeof /** @type {any} */ (existing.fn).cancel === 'function') {
-            /** @type {any} */ (existing.fn).cancel();
-        }
+        existing?.cancel();
         functions.delete(key);
-        return () => { };
+        return () => {};
     }
-    const currentInterval = getChatBackupThrottleInterval();
-    if (!existing || existing.interval !== currentInterval) {
-        if (existing && typeof /** @type {any} */ (existing.fn).cancel === 'function') {
-            /** @type {any} */ (existing.fn).cancel();
-        }
-        const fn = currentInterval === 0
-            ? schedule
-            : _.throttle(schedule, currentInterval, { leading: true, trailing: true });
-        functions.set(key, { fn, interval: currentInterval });
-    }
-    return functions.get(key).fn;
+    const interval = getChatBackupThrottleInterval();
+    if (existing?.interval === interval) return existing.run;
+    existing?.cancel();
+    const throttle = interval === 0
+        ? { run: schedule, flush: () => {}, cancel: () => {} }
+        : createDrainingThrottle(schedule, interval);
+    functions.set(key, { ...throttle, interval });
+    return throttle.run;
 }
 
 function backupRowChat(repo, handle, charDir, name, directory, options = {}) {
     const backupName = options.isGroup ? name : charDir;
-    const key = JSON.stringify([handle, charDir, name, !!options.isGroup, options.groupId ?? '']);
-    const schedule = getThrottledBackup(rowBackupFunctions, key, write => {
+    const chatKey = [charDir, name, !!options.isGroup, options.groupId ?? ''];
+    const key = JSON.stringify([directory, handle, ...chatKey]);
+    const schedule = getBackupFunction(handle, chatKey, directory, write => {
         pendingRowBackups.set(key, () => backupChat(directory, backupName, write));
         rowBackupDrain ??= drainRowBackups();
     });
@@ -175,8 +158,7 @@ function backupRowChat(repo, handle, charDir, name, directory, options = {}) {
 
 async function drainRowBackups() {
     try {
-        // Keep one exporter active. A later write supersedes a waiting backup
-        // for the same chat, or schedules a follow-up if it is already active.
+        // A newer save supersedes the pending export for the same chat.
         for (const [key, write] of pendingRowBackups) {
             pendingRowBackups.delete(key);
             await write();
@@ -186,8 +168,17 @@ async function drainRowBackups() {
     }
 }
 
-export async function flushRowChatBackups() {
-    for (const { fn } of rowBackupFunctions.values()) fn.flush?.();
+export async function flushChatBackups(directory) {
+    const functions = backupFunctions.get(directory);
+    backupFunctions.delete(directory);
+    if (functions) {
+        for (const entry of functions.values()) entry.flush();
+    }
+    await rowBackupDrain;
+}
+
+export async function flushAllChatBackups() {
+    await Promise.all([...backupFunctions.keys()].map(flushChatBackups));
     await rowBackupDrain;
 }
 
@@ -629,29 +620,10 @@ export function isPathUnderDirectory(candidatePath, directoryPath) {
 }
 
 process.on('exit', () => {
-    for (const entry of backupFunctions.values()) {
-        if (typeof /** @type {any} */ (entry.fn).flush === 'function') {
-            /** @type {any} */ (entry.fn).flush();
-        }
+    for (const directory of backupFunctions.keys()) {
+        void flushChatBackups(directory);
     }
 });
-
-/**
- * Test-only: clear the per-handle chat-backup throttle map so each test
- * starts with a leading-edge call window. Production code never calls this.
- * The 10s throttle is module-scoped and survives across tests in the same
- * worker, which would otherwise hide backup activity behind a deferred
- * trailing call that fires after the test has already cleaned up its data
- * dir. Exported for tests in tests/storage/endpoints/.
- */
-export function _resetChatBackupThrottlesForTests() {
-    for (const functions of [backupFunctions, rowBackupFunctions]) {
-        for (const { fn } of functions.values()) fn.cancel?.();
-        functions.clear();
-    }
-    pendingRowBackups.clear();
-    return rowBackupDrain;
-}
 
 /**
  * Imports a chat from Ooba's format.
@@ -2272,7 +2244,7 @@ export async function trySaveChat(chatData, filePath, skipIntegrityCheck = false
 
     tryWriteFileSync(filePath, jsonlData);
     writeChatSyncState(filePath, { integrity: nextIntegrity, updated_at: Date.now() });
-    getBackupFunction(handle, cardName)(backupDirectory, cardName, jsonlData);
+    getBackupFunction(handle, cardName, backupDirectory)(backupDirectory, cardName, jsonlData);
     return nextIntegrity;
 }
 
@@ -2327,7 +2299,7 @@ router.post('/save', validateAvatarUrlMiddleware, async function (request, respo
                 chat_metadata: applyIntegrityToMetadata(headerInput.chat_metadata, integrity),
             };
             const jsonlData = [headerWithIntegrity, ...body].map(m => JSON.stringify(m)).join('\n');
-            getBackupFunction(handle, cardName)(request.user.directories.backups, cardName, jsonlData);
+            getBackupFunction(handle, cardName, request.user.directories.backups)(request.user.directories.backups, cardName, jsonlData);
         } catch (backupErr) {
             console.error('Chat backup after save failed', backupErr);
         }
@@ -2490,7 +2462,7 @@ router.post('/append', validateAvatarUrlMiddleware, async function (request, res
                     chat_metadata: applyIntegrityToMetadata(header.chat_metadata, newIntegrity),
                 };
                 const jsonlData = [headerWithIntegrity, ...cleanedMessages].map(m => JSON.stringify(m)).join('\n');
-                getBackupFunction(handle, cardName)(request.user.directories.backups, cardName, jsonlData);
+                getBackupFunction(handle, cardName, request.user.directories.backups)(request.user.directories.backups, cardName, jsonlData);
             } catch (backupErr) {
                 console.error('Chat backup after append failed', backupErr);
             }
@@ -2553,7 +2525,7 @@ router.post('/append', validateAvatarUrlMiddleware, async function (request, res
                 chat_metadata: applyIntegrityToMetadata(existing.header?.chat_metadata, newIntegrity),
             };
             const jsonlData = [headerWithIntegrity, ...mergedBody].map(m => JSON.stringify(m)).join('\n');
-            getBackupFunction(handle, cardName)(request.user.directories.backups, cardName, jsonlData);
+            getBackupFunction(handle, cardName, request.user.directories.backups)(request.user.directories.backups, cardName, jsonlData);
         } catch (backupErr) {
             console.error('Chat backup after append failed', backupErr);
         }
@@ -2683,7 +2655,7 @@ router.post('/patch', validateAvatarUrlMiddleware, async function (request, resp
                 chat_metadata: applyIntegrityToMetadata(mergedHeader.chat_metadata, newIntegrity),
             };
             const jsonlData = [headerWithIntegrity, ...patchedMessages].map(m => JSON.stringify(m)).join('\n');
-            getBackupFunction(handle, cardName)(request.user.directories.backups, cardName, jsonlData);
+            getBackupFunction(handle, cardName, request.user.directories.backups)(request.user.directories.backups, cardName, jsonlData);
         } catch (backupErr) {
             console.error('Chat backup after patch failed', backupErr);
         }
@@ -2835,7 +2807,7 @@ router.post('/meta/patch', validateAvatarUrlMiddleware, async function (request,
                     chat_metadata: applyIntegrityToMetadata(newHeader.chat_metadata, saved.integrity),
                 };
                 const jsonlData = [headerWithIntegrity].map(m => JSON.stringify(m)).join('\n');
-                getBackupFunction(handle, cardName)(request.user.directories.backups, cardName, jsonlData);
+                getBackupFunction(handle, cardName, request.user.directories.backups)(request.user.directories.backups, cardName, jsonlData);
             } catch (backupErr) {
                 console.error('Chat backup after meta/patch failed', backupErr);
             }
@@ -2869,7 +2841,7 @@ router.post('/meta/patch', validateAvatarUrlMiddleware, async function (request,
                 chat_metadata: applyIntegrityToMetadata(newHeader.chat_metadata, result.integrity),
             };
             const jsonlData = [headerWithIntegrity, ...(existing.body ?? [])].map(m => JSON.stringify(m)).join('\n');
-            getBackupFunction(handle, cardName)(request.user.directories.backups, cardName, jsonlData);
+            getBackupFunction(handle, cardName, request.user.directories.backups)(request.user.directories.backups, cardName, jsonlData);
         } catch (backupErr) {
             console.error('Chat backup after meta/patch failed', backupErr);
         }
@@ -3145,7 +3117,7 @@ router.post('/state/patch', async function (request, response) {
                 const backupName = repoKey.isGroup ? repoKey.groupId : (repoKey.charDir ?? '');
                 if (backupName) {
                     const jsonlData = [headerWithIntegrity, ...(chatDoc.body ?? [])].map(m => JSON.stringify(m)).join('\n');
-                    getBackupFunction(repoKey.handle, backupName)(request.user.directories.backups, backupName, jsonlData);
+                    getBackupFunction(repoKey.handle, backupName, request.user.directories.backups)(request.user.directories.backups, backupName, jsonlData);
                 }
             }
         } catch (backupErr) {
@@ -3885,7 +3857,7 @@ router.post('/group/append', async function (request, response) {
                             chat_metadata: applyIntegrityToMetadata(chatDoc.header?.chat_metadata, chatDoc.integrity),
                         };
                         const jsonlData = [headerWithIntegrity, ...(chatDoc.body ?? [])].map(m => JSON.stringify(m)).join('\n');
-                        getBackupFunction(handle, id)(request.user.directories.backups, id, jsonlData);
+                        getBackupFunction(handle, id, request.user.directories.backups)(request.user.directories.backups, id, jsonlData);
                     }
                 } catch (backupErr) {
                     console.error('Chat backup after group/append failed', backupErr);
@@ -3978,7 +3950,7 @@ router.post('/group/patch', async function (request, response) {
                     chat_metadata: applyIntegrityToMetadata(patched.header?.chat_metadata, saved.integrity),
                 };
                 const jsonlData = [headerWithIntegrity, ...(patched.body ?? [])].map(m => JSON.stringify(m)).join('\n');
-                getBackupFunction(handle, id)(request.user.directories.backups, id, jsonlData);
+                getBackupFunction(handle, id, request.user.directories.backups)(request.user.directories.backups, id, jsonlData);
             } catch (backupErr) {
                 console.error('Chat backup after group/patch failed', backupErr);
             }
@@ -4131,7 +4103,7 @@ router.post('/group/meta/patch', async function (request, response) {
                     chat_metadata: applyIntegrityToMetadata(newHeader.chat_metadata, saved.integrity),
                 };
                 const jsonlData = [headerWithIntegrity].map(m => JSON.stringify(m)).join('\n');
-                getBackupFunction(handle, id)(request.user.directories.backups, id, jsonlData);
+                getBackupFunction(handle, id, request.user.directories.backups)(request.user.directories.backups, id, jsonlData);
             } catch (backupErr) {
                 console.error('Chat backup after group/meta/patch failed', backupErr);
             }
@@ -4157,7 +4129,7 @@ router.post('/group/meta/patch', async function (request, response) {
                 chat_metadata: applyIntegrityToMetadata(newHeader.chat_metadata, result.integrity),
             };
             const jsonlData = [headerWithIntegrity, ...(existing.body ?? [])].map(m => JSON.stringify(m)).join('\n');
-            getBackupFunction(handle, id)(request.user.directories.backups, id, jsonlData);
+            getBackupFunction(handle, id, request.user.directories.backups)(request.user.directories.backups, id, jsonlData);
         } catch (backupErr) {
             console.error('Chat backup after group/meta/patch failed', backupErr);
         }

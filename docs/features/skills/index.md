@@ -94,6 +94,13 @@ The orchestrator can limit which Skills each agent sees. At runtime, the names a
 
 Director's default profile binds the right Skills to each agent. Other modes show every installed Skill by default, and you can narrow that in **Workbench → Orchestration**.
 
+## Writing entries
+
+- **Skill manager** under **Workbench → Orchestration → Setup** — install, edit, rename, move scope, delete.
+- **Inline skill editor** — file tree and Markdown editor for `SKILL.md` and sub-files.
+- **Import / export** — bundle a preset's or character's skills when you export it, and install bundled skills on import. See [Skill management](/features/skills/management).
+- **Workbench AI iteration** — when you ask the AI to extract a writing rule into a skill, it creates the skill and updates the agent's system prompt.
+
 ## Bundled Skills
 
 Luker ships a set of roleplay Skills covering anti-formula writing, character voice, output discipline and event summaries. They are installed to the global scope on first start and can be browsed, imported or replaced in the Skill management panel.
