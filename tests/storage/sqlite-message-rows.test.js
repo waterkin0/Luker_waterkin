@@ -177,7 +177,9 @@ test('SQLite chat HTTP handlers preserve JSON responses and use line based backu
     const directories = Object.fromEntries(['chats', 'groupChats', 'groups', 'characters', 'backups'].map(name => [name, path.join(env.root, name)]));
     directories.root = env.root;
     for (const dir of Object.values(directories)) fs.mkdirSync(dir, { recursive: true });
-    const { router, appendMessagesToChatFile, flushChatBackups } = await import('../../src/endpoints/chats.js');
+    const { router } = await import('../../src/endpoints/chats.js');
+    const { appendMessages } = await import('../../src/chats/service.js');
+    const { flushChatBackups } = await import('../../src/chats/backups.js');
     await initStorage({ mode: 'sqlite', directoriesByHandle: () => directories });
     const repo = getChatRepo();
     function call(route, payload) {
@@ -220,10 +222,8 @@ test('SQLite chat HTTP handlers preserve JSON responses and use line based backu
             && JSON.parse(fs.readFileSync(path.join(directories.backups, file), 'utf8').split('\n')[1]).mes === 'updated'));
 
         const group = { isGroup: true, groupId: 'g' };
-        const generated = await appendMessagesToChatFile({
-            filePath: path.join(directories.groupChats, 'g.jsonl'), handle: 'u', charDir: '', name: 'g',
-            ...group, messages: [{ mes: 'generated' }],
-        });
+        const generated = await appendMessages({ handle: 'u', directories }, { isGroup: true, id: 'g' },
+            { messages: [{ mes: 'generated' }] });
         assert.equal(generated.appended, 1);
         const groupPatch = await call('/group/patch', { id: 'g', integrity: generated.integrity, operations: [
             { op: 'replace', path: '/body/0/mes', value: 'group edit' },

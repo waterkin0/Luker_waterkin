@@ -1,5 +1,6 @@
 import { prepareIndexStableChatPatch } from '../../public/scripts/util/chat-message-patch.js';
 import { applyPatch } from '../../public/scripts/util/fast-json-patch.js';
+import { fingerprintJsonValue } from '../../public/scripts/lib/json-fingerprint.js';
 
 describe('chat message snapshot patches', () => {
     test('copies only edited messages and retains sequential conflict tests', () => {
@@ -14,8 +15,10 @@ describe('chat message snapshot patches', () => {
             { op: 'replace', path: '/1/extra/property/nested', value: false },
         ];
         const prepared = prepareIndexStableChatPatch(previous, operations);
-        expect(prepared.operations.filter(op => op.op === 'test').map(op => op.value.mes))
-            .toEqual(['current floor', 'edited', 'edited']);
+        const afterAdd = { mes: 'edited', swipes: ['one', 'two'], extra: { flag: true, property: { nested: true } } };
+        expect(prepared.operations.filter(op => op.op === 'test')).toEqual([
+            previous[1], afterAdd, { ...afterAdd, swipes: ['two'] },
+        ].map(value => ({ op: 'test', path: '/1', hash: fingerprintJsonValue(value) })));
         expect(applyPatch(previous, prepared.operations).newDocument).toEqual(prepared.snapshot);
         expect(prepared.snapshot[0]).toBe(previous[0]);
         expect(prepared.snapshot[1]).not.toBe(previous[1]);

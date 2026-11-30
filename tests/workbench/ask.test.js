@@ -172,6 +172,55 @@ describe('workbench Ask model & source readers', () => {
         expect(plain.answer).toBe('Direct answer');
     });
 
+    test('askTools emits only non-empty enum values across all tool schemas and runAsk accepts omitted suggest', async () => {
+        const collectEnums = (schema, path, out = []) => {
+            if (!schema || typeof schema !== 'object') return out;
+            if (Array.isArray(schema.enum)) out.push({ path, values: schema.enum });
+            if (schema.properties && typeof schema.properties === 'object') {
+                for (const [k, v] of Object.entries(schema.properties)) {
+                    collectEnums(v, `${path}.properties.${k}`, out);
+                }
+            }
+            if (schema.items) collectEnums(schema.items, `${path}.items`, out);
+            for (const key of ['anyOf', 'oneOf', 'allOf']) {
+                if (Array.isArray(schema[key])) {
+                    schema[key].forEach((entry, idx) => collectEnums(entry, `${path}.${key}[${idx}]`, out));
+                }
+            }
+            return out;
+        };
+
+        const tools = askTools();
+        const allEnums = tools.flatMap(t => collectEnums(t.function?.parameters, t.function?.name || 'unknown'));
+        expect(allEnums.length).toBeGreaterThan(0);
+        for (const { path, values } of allEnums) {
+            expect({ path, length: values.length }).toEqual({ path, length: expect.any(Number) });
+            expect(values.length).toBeGreaterThan(0);
+            for (const value of values) {
+                expect(typeof value).toBe('string');
+                expect(value.length).toBeGreaterThan(0);
+            }
+        }
+
+        const answerTool = tools.find(t => t.function.name === 'wb_answer');
+        expect(answerTool.function.parameters.properties.suggest.enum).toEqual([
+            'memory', 'memory_graph', 'orch', 'sd', 'preset', 'card', 'world',
+        ]);
+        expect(answerTool.function.parameters.required).toEqual(['text']);
+
+        const res = await runAsk({
+            question: 'No edit needed',
+            overview: {},
+            readers: {},
+            request: async () => ({
+                text: '',
+                calls: [{ id: 'c1', name: 'wb_answer', args: { text: 'Everything looks fine.' } }],
+            }),
+        });
+        expect(res.answer).toBe('Everything looks fine.');
+        expect(res.suggest).toBe('');
+    });
+
     test('request attribution, grouping, clip, and tools filtering', () => {
         expect(askTools({ inspector: false }).map(t => t.function.name)).not.toContain('wb_list_requests');
         const answerTool = askTools().find(t => t.function.name === 'wb_answer');
@@ -239,6 +288,16 @@ describe('workbench Ask model & source readers', () => {
             searchText: '【工作台说明】你在 Luker「工作台」里帮用户修改「预设」 cpa_list_entries',
         }).kind).toBe('iterate');
         expect(attribute({ id: 'a' }, { mainReplyIds: new Set(['a']) }).guessed).toBe(false);
+        expect(attribute({
+            id: 'srv-attr-1',
+            type: 'chat',
+            attribution: { kind: 'memory', label: '记忆图 · 召回规划', guessed: true },
+        })).toEqual({ kind: 'memory', label: '记忆图 · 召回规划', guessed: true });
+        expect(attribute({
+            id: 'srv-main-1',
+            type: 'chat',
+            attribution: { kind: 'other', label: '其他', guessed: true },
+        }, { mainReplyIds: new Set(['srv-main-1']) })).toEqual({ kind: 'main', label: '主模型回复', guessed: false });
         expect(attribute({ messageCount: 30 }).kind).toBe('main');
         expect(attribute({ messageCount: 2 }).kind).toBe('other');
 

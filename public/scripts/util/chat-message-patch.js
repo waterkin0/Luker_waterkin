@@ -1,5 +1,6 @@
 import { applyPatch } from './fast-json-patch.js';
 import { cloneAsJsonWire } from './json-clone.js';
+import { createPatchTestOperation } from '../lib/json-fingerprint.js';
 
 /**
  * Prepare a patch against a private, JSON-normalized chat snapshot. Untouched
@@ -32,7 +33,7 @@ export function prepareIndexStableChatPatch(previous, operations) {
             lastTestedIndex = index;
         } else {
             if ((op === 'replace' || op === 'remove') && index !== lastTestedIndex) {
-                guarded.push({ op: 'test', path: `/${index}`, value: cloneAsJsonWire(next[index]) });
+                guarded.push(createPatchTestOperation(`/${index}`, next[index]));
                 lastTestedIndex = index;
             }
             if (!edited.has(index)) {

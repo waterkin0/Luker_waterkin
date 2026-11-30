@@ -7,7 +7,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import request from 'supertest';
 
 import { ENDPOINT_HARNESSES, makeEndpointHarness } from '../harness/endpoint-harness.js';
-import { router as chatsRouter, flushChatBackups } from '../../../src/endpoints/chats.js';
+import { router as chatsRouter } from '../../../src/endpoints/chats.js';
+import { flushChatBackups } from '../../../src/chats/backups.js';
 import { acquireWriter } from '../../../src/sync/in-progress-gate.js';
 import { getChatRepo } from '../../../src/storage/index.js';
 import { currentScopeForResources } from '../../harness/storage-scope.js';

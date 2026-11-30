@@ -17,6 +17,7 @@ import {
     extension_prompt_roles,
     extension_prompt_types,
     Generate,
+    getCharacterName,
     getCurrentChatId,
     getExtensionPrompt,
     getExtensionPromptMaxDepth,
@@ -63,35 +64,40 @@ import { getNetworkProxy } from './extensions/connection-manager/network-proxy.j
 import { withProfileRetry } from './extensions/connection-manager/profile-retry.js';
 
 import { getEventSourceStream } from './sse-stream.js';
-import { getLukerResponseMeta, onLukerResponseMeta } from './ws-delivery.js';
+import { bindLukerResponseMeta, getLukerResponseMeta, onLukerResponseMeta } from './ws-delivery.js';
 import { createGenerationMetaTracker } from './lib/response-meta-subscription.js';
 import { chat_completion_sources, extractStreamingReply } from './lib/openai-streaming-reply.js';
 export { chat_completion_sources };
 import { transientSessionHeaders } from './lib/transient-session.js';
 import {
-    resolveClaudeModelCapabilities,
-    resolveGeminiModelCapabilities,
-    resolveMinimaxModelCapabilities,
-    resolveOpenAIModelCapabilities,
+    DIRECT_SOURCES,
+    resolveModelCapabilities,
+    resolveModelContextWindow,
 } from './lib/provider-capabilities.js';
+import { reconcileGeminiStickyToggles } from './lib/capabilities/index.js';
 import {
     ProtocolParseError,
     createProtocolStreamParser,
+    extractChatCompletionErrorMessage,
+    getSseEventName,
     isParsedTurnEmpty,
     parseCompatChatCompletionResponse,
     parsedTurnToChatCompletion,
     resolveWireProtocol,
+    syncParsedTurnIntoStreamState,
 } from './lib/protocol-parser/index.js';
 import { resolveStreamingToolReplyTarget } from './lib/streaming-tool-reply.js';
+import { hasNativePartsInlineImage, matchesNativePartsImageRef } from './lib/native-parts-media.js';
 import { readPresetDocument } from './named-resource-read.js';
+import { peekPresetSlot, readPresetDocumentSync, setPresetSlotHydrated } from './util/lazy-preset-slots.js';
 import { hydrateIndexedPresetEntries } from './util/preset-hydration.js';
 import {
     areLookupNamesEqual,
     findCanonicalNameInList,
-    clamp,
     createThumbnail,
     delay,
     download,
+    escapeHtml,
     getAudioDurationFromDataURL,
     getBase64Async,
     getFileText,
@@ -210,18 +216,13 @@ const default_bias_presets = {
     ],
 };
 
-const max_2k = 2047;
 const max_4k = 4095;
 const max_8k = 8191;
-const max_16k = 16383;
 const max_32k = 32767;
 const max_64k = 65535;
 const max_128k = 128 * 1000;
 const max_200k = 200 * 1000;
 const max_256k = 256 * 1000;
-const max_400k = 400 * 1000;
-const max_1mil = 1000 * 1000;
-const max_1050k = 1050 * 1000;
 const max_2mil = 2000 * 1000;
 const unlocked_max = max_2mil;
 const oai_max_temp = 2.0;
@@ -411,14 +412,27 @@ export function getActiveCardBoundGhostSnapshot() {
  * the same object identity mirrors the global preset list: a consumer that
  * already holds `presets[i]` must observe the saved values.
  *
- * @param {{ghostValue: string, body: object}} snapshot Invocation-time runtime slot.
+ * @param {{ghostValue: string, body: object}|string} snapshot Invocation-time runtime slot or preset name.
  * @param {object} body
  * @returns {boolean} true when a matching runtime slot was refreshed
  */
 export function refreshCharacterBoundPresetRuntimeBody(snapshot, body) {
-    if (!snapshot || typeof snapshot !== 'object' || !snapshot.ghostValue) return false;
-    const cached = characterBoundPresetState.runtimeOptions.get(snapshot.ghostValue);
-    if (!cached || cached.body !== snapshot.body) return false;
+    if (!snapshot) return false;
+    let cached = null;
+    if (typeof snapshot === 'string') {
+        for (const entry of characterBoundPresetState.runtimeOptions.values()) {
+            if (entry?.name === snapshot) {
+                cached = entry;
+                break;
+            }
+        }
+        if (!cached?.body) return false;
+    } else if (typeof snapshot === 'object' && snapshot.ghostValue) {
+        cached = characterBoundPresetState.runtimeOptions.get(snapshot.ghostValue);
+        if (!cached || cached.body !== snapshot.body) return false;
+    } else {
+        return false;
+    }
     const stripped = stripOpenAIConnectionFieldsFromPreset(body);
     const target = cached.body;
     for (const key of Object.keys(target)) {
@@ -1587,8 +1601,7 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
             if (attached) {
                 const keepGeminiNativeForImage = media.type === MEDIA_TYPE.IMAGE
                     && chatMessage.role === 'assistant'
-                    && Array.isArray(chatMessage.native_parts)
-                    && chatMessage.native_parts.some(p => p && !p.thought && (p.inlineData || p.inline_data));
+                    && hasNativePartsInlineImage(chatMessage.native_parts);
                 if (!keepGeminiNativeForImage) {
                     chatMessage.native_parts = null;
                 }
@@ -1610,8 +1623,8 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
             }
         }
 
-        if (Array.isArray(chatMessage.native_parts) && chatMessage.native_parts.some(p => p && (p.inlineData || p.inline_data))) {
-            const hasNonThoughtInlineImage = chatMessage.native_parts.some(p => p && !p.thought && (p.inlineData || p.inline_data));
+        if (hasNativePartsInlineImage(chatMessage.native_parts, { includeThought: true })) {
+            const hasNonThoughtInlineImage = hasNativePartsInlineImage(chatMessage.native_parts);
             if (!imageInlining) {
                 chatMessage.native_parts = null;
             } else if (hasNonThoughtInlineImage && activeMedia.length === 0) {
@@ -2352,9 +2365,7 @@ export async function prepareOpenAIMessages({
  * @returns {string} Error message to display and throw
  */
 function getChatCompletionErrorMessage(data, response) {
-    const error = data?.error ?? data?.detail?.error;
-    const message = typeof error === 'string' ? error : (error?.message || error?.code || error?.type);
-    return String(message || (!response.ok && response.statusText) || t`Unknown error`);
+    return extractChatCompletionErrorMessage(data, response, t`Unknown error`);
 }
 
 /**
@@ -3671,13 +3682,6 @@ export async function createGenerationParameters(settings, model, type, messages
         });
     }
 
-    // "OpenAI-like" sources
-    const gptSources = [
-        chat_completion_sources.OPENAI,
-        chat_completion_sources.AZURE_OPENAI,
-        chat_completion_sources.OPENROUTER,
-    ];
-
     // Sources that support the "seed" parameter
     const seedSupportedSources = [
         chat_completion_sources.OPENAI,
@@ -3747,14 +3751,20 @@ export async function createGenerationParameters(settings, model, type, messages
         chat_completion_sources.WORKERS_AI,
     ];
 
-    const isO1 = gptSources.includes(settings.chat_completion_source) && ['o1-2024-12-17', 'o1'].includes(model);
+    const modelCaps = resolveModelCapabilities(model, { source: settings.chat_completion_source });
+    const streamingDisabledByModel = modelCaps.streaming === false
+        && settings.chat_completion_source !== chat_completion_sources.OPENAI_RESPONSES;
     const isWorkersAIJsonMode = settings.chat_completion_source === chat_completion_sources.WORKERS_AI && jsonSchema;
     const stream = allowStreamingForQuiet
-        ? (!isO1 && !isWorkersAIJsonMode)
-        : (settings.stream_openai && type !== 'quiet' && !isO1 && !isWorkersAIJsonMode);
+        ? (!streamingDisabledByModel && !isWorkersAIJsonMode)
+        : (settings.stream_openai && type !== 'quiet' && !streamingDisabledByModel && !isWorkersAIJsonMode);
 
     const noMultiSwipeTypes = ['quiet', 'impersonate', 'continue'];
-    const canMultiSwipe = settings.n > 1 && !noMultiSwipeTypes.includes(type) && multiswipeSources.includes(settings.chat_completion_source);
+    const enforceNRestriction = DIRECT_SOURCES.has(settings.chat_completion_source) || modelCaps.crossSourceModelRestrictions;
+    const canMultiSwipe = settings.n > 1
+        && !noMultiSwipeTypes.includes(type)
+        && multiswipeSources.includes(settings.chat_completion_source)
+        && !(enforceNRestriction && modelCaps.params.n === 'unsupported');
 
     let logit_bias = {};
     if (settings.bias_preset_selected
@@ -3804,10 +3814,6 @@ export async function createGenerationParameters(settings, model, type, messages
         generate_data.azure_base_url = settings.azure_base_url;
         generate_data.azure_deployment_name = settings.azure_deployment_name;
         generate_data.azure_api_version = settings.azure_api_version;
-        // Reasoning effort is not supported on some Azure models (e.g. GPT-3.x, GPT-4.x)
-        if (/^gpt-[34]/.test(model)) {
-            delete generate_data.reasoning_effort;
-        }
     }
 
     if (!canMultiSwipe && ToolManager.canPerformToolCalls(type, settings, model)) {
@@ -3853,17 +3859,6 @@ export async function createGenerationParameters(settings, model, type, messages
     const useLogprobs = !!power_user.request_token_probabilities;
     if (useLogprobs && logprobsSupportedSources.includes(settings.chat_completion_source)) {
         generate_data.logprobs = 5;
-    }
-
-    // Remove logit bias/logprobs/stop-strings if not supported by the model
-    const isVision = (m) => ['gpt', 'vision'].every(x => typeof m === 'string' && m.includes(x));
-    if (gptSources.includes(settings.chat_completion_source) && isVision(model)) {
-        delete generate_data.logit_bias;
-        delete generate_data.stop;
-        delete generate_data.logprobs;
-    }
-    if (gptSources.includes(settings.chat_completion_source) && /gpt-4.5/.test(model)) {
-        delete generate_data.logprobs;
     }
 
     if (settings.chat_completion_source === chat_completion_sources.CLAUDE) {
@@ -3963,62 +3958,9 @@ export async function createGenerationParameters(settings, model, type, messages
     generate_data.custom_exclude_body = substituteParams(settings.custom_exclude_body);
     generate_data.custom_include_headers = substituteParams(settings.custom_include_headers);
 
-    // https://docs.cohere.com/reference/chat (verified 2026-11-25):
-    // p in [0.01, 0.99], frequency_penalty & presence_penalty in [0.0, 1.0], up to 5 stop_sequences.
     if (settings.chat_completion_source === chat_completion_sources.COHERE) {
-        generate_data.top_p = Math.min(Math.max(Number(settings.top_p_openai), 0.01), 0.99); // cap-ok: Cohere v2 documented p range [0.01, 0.99]
         generate_data.top_k = Number(settings.top_k_openai);
-        generate_data.frequency_penalty = Math.min(Math.max(Number(settings.freq_pen_openai), 0), 1); // cap-ok: Cohere v2 documented penalty range [0, 1]
-        generate_data.presence_penalty = Math.min(Math.max(Number(settings.pres_pen_openai), 0), 1); // cap-ok: Cohere v2 documented penalty range [0, 1]
         generate_data.stop = getCustomStoppingStrings(5); // cap-ok: Cohere v2 documented maximum of 5 stop_sequences
-    }
-
-    if (settings.chat_completion_source === chat_completion_sources.PERPLEXITY) {
-        // Perplexity accepts frequency_penalty/presence_penalty only at their default 0
-        // and rejects unrecognized top-level fields, so drop the penalties.
-        delete generate_data.frequency_penalty;
-        delete generate_data.presence_penalty;
-        delete generate_data.stop;
-    }
-
-    // https://console.groq.com/docs/openai
-    if (settings.chat_completion_source === chat_completion_sources.GROQ) {
-        // Groq ignores frequency_penalty/presence_penalty on all current models.
-        delete generate_data.frequency_penalty;
-        delete generate_data.presence_penalty;
-    }
-
-    // https://api-docs.deepseek.com/api/create-chat-completion
-    if (settings.chat_completion_source === chat_completion_sources.DEEPSEEK) {
-        generate_data.top_p = generate_data.top_p || Number.EPSILON;
-        // DeepSeek deprecated presence/frequency penalty; the API ignores them.
-        delete generate_data.frequency_penalty;
-        delete generate_data.presence_penalty;
-        // DeepSeek thinking mode rejects native `tool_choice` (returns 400). Only explicit
-        // non-auto/non-off reasoning_effort enables thinking on the backend. Plain-text
-        // function calling never sends native `tool_choice` upstream.
-        if (!isPlainTextTools && generate_data.reasoning_effort && generate_data.reasoning_effort !== 'off' && generate_data.reasoning_effort !== 'auto') {
-            delete generate_data.tool_choice;
-        }
-    }
-
-    if (settings.chat_completion_source === chat_completion_sources.XAI) {
-        // The grok-3 family does not support presence/frequency penalties or stop sequences.
-        if (model.includes('grok-3')) {
-            delete generate_data.presence_penalty;
-            delete generate_data.frequency_penalty;
-            delete generate_data.stop;
-        }
-
-        if (model.includes('grok-4') || model.includes('grok-code')) {
-            delete generate_data.presence_penalty;
-            delete generate_data.frequency_penalty;
-
-            // grok-4-fast-non-reasoning accepts stop
-            if (!model.includes('grok-4-fast-non-reasoning')) {
-                delete generate_data.stop;
-            }
-        }
     }
 
     // https://docs.electronhub.ai/api-reference/chat/completions
@@ -4035,11 +3977,8 @@ export async function createGenerationParameters(settings, model, type, messages
 
     // https://docs.z.ai/api-reference/llm/chat-completion
     if (settings.chat_completion_source === chat_completion_sources.ZAI) {
-        generate_data.top_p = generate_data.top_p || 0.01;
-        generate_data.stop = getCustomStoppingStrings(1);
+        generate_data.stop = getCustomStoppingStrings(1); // cap-ok: Z.AI documented maximum of 1 stop sequence
         generate_data.zai_endpoint = settings.zai_endpoint || ZAI_ENDPOINT.COMMON;
-        delete generate_data.presence_penalty;
-        delete generate_data.frequency_penalty;
     }
 
     if (settings.chat_completion_source === chat_completion_sources.POLLINATIONS) {
@@ -4052,22 +3991,8 @@ export async function createGenerationParameters(settings, model, type, messages
         generate_data.min_p = Number(settings.min_p_openai);
     }
 
-    // https://platform.kimi.ai/docs/api/models-overview
-    // Active Kimi models fix sampling server-side; passing temperature, top_p,
-    // presence_penalty or frequency_penalty returns an error, so drop them.
-    if (settings.chat_completion_source === chat_completion_sources.MOONSHOT) {
-        delete generate_data.temperature;
-        delete generate_data.top_p;
-        delete generate_data.frequency_penalty;
-        delete generate_data.presence_penalty;
-    }
-
     if (settings.chat_completion_source === chat_completion_sources.MINIMAX) {
         generate_data.minimax_endpoint = settings.minimax_endpoint || MINIMAX_ENDPOINT.GLOBAL;
-        // MiniMax requires temperature in (0.0, 1.0]; zero is rejected.
-        if (Number.isFinite(generate_data.temperature)) {
-            generate_data.temperature = clamp(generate_data.temperature, Number.EPSILON, 1.0);
-        }
     }
 
     if (settings.chat_completion_source === chat_completion_sources.WORKERS_AI) {
@@ -4112,112 +4037,11 @@ export async function createGenerationParameters(settings, model, type, messages
         generate_data.seed = settings.seed;
     }
 
-    const openaiCaps = resolveOpenAIModelCapabilities(model);
-    const isDirectOrOpenRouterOSeries = ([chat_completion_sources.OPENAI, chat_completion_sources.AZURE_OPENAI].includes(settings.chat_completion_source) && openaiCaps.isOSeries)
-        || (chat_completion_sources.OPENROUTER === settings.chat_completion_source && /^openai\/(o1|o3|o4)/.test(model));
-
-    if (isDirectOrOpenRouterOSeries) {
-        generate_data.max_completion_tokens = generate_data.max_tokens;
-        delete generate_data.max_tokens;
-        delete generate_data.logprobs;
-        delete generate_data.stop;
-        delete generate_data.logit_bias;
-        delete generate_data.temperature;
-        delete generate_data.top_p;
-        delete generate_data.frequency_penalty;
-        delete generate_data.presence_penalty;
-        if (openaiCaps.isO1) {
-            generate_data.messages.forEach((msg) => {
-                if (msg.role === 'system') {
-                    msg.role = 'user';
-                }
-            });
-            delete generate_data.n;
-        }
-    }
-
-    if (gptSources.includes(settings.chat_completion_source) && openaiCaps.isGpt5) {
-        generate_data.max_completion_tokens = generate_data.max_tokens;
-        delete generate_data.max_tokens;
-        delete generate_data.logprobs;
-        if (!openaiCaps.isChatLatestGpt5) {
-            if (openaiCaps.isGpt51To54NonChat && (!generate_data.reasoning_effort || generate_data.reasoning_effort === 'off')) {
-                delete generate_data.frequency_penalty;
-                delete generate_data.presence_penalty;
-                delete generate_data.logit_bias;
-                delete generate_data.stop;
-            } else {
-                delete generate_data.temperature;
-                delete generate_data.top_p;
-                delete generate_data.frequency_penalty;
-                delete generate_data.presence_penalty;
-                delete generate_data.logit_bias;
-                delete generate_data.stop;
-            }
-        }
-        // Azure documents that gpt-5.6 cannot combine native tools with reasoning on
-        // Chat Completions: the request fails even without an explicit effort.
-        // Disable reasoning when native tools are present (plain-text tools are never
-        // sent as native `tools` upstream).
-        if (!isPlainTextTools
-            && settings.chat_completion_source === chat_completion_sources.AZURE_OPENAI
-            && /gpt-5\.6/.test(model)
-            && Array.isArray(generate_data.tools) && generate_data.tools.length > 0) {
-            generate_data.reasoning_effort = 'off';
-        }
-    }
-
-    if (gptSources.includes(settings.chat_completion_source) && openaiCaps.isGpt6) {
-        generate_data.max_completion_tokens = generate_data.max_tokens;
-        delete generate_data.max_tokens;
-        delete generate_data.temperature;
-        delete generate_data.top_p;
-        delete generate_data.logprobs;
-        // `none` reasoning effort is rejected on GPT-6 Astra / Sol models; fall back to `low`.
-        if (openaiCaps.rejectsReasoningNone && generate_data.reasoning_effort === 'off') {
-            generate_data.reasoning_effort = 'low';
-        }
-    }
-
-    // OpenAI Responses API: reasoning models reject temperature and top_p.
-    if (settings.chat_completion_source === chat_completion_sources.OPENAI_RESPONSES
-        && openaiCaps.isReasoningModel
-        && !(openaiCaps.isGpt51To54NonChat && generate_data.reasoning_effort === 'off')) {
-        delete generate_data.temperature;
-        delete generate_data.top_p;
-    }
-
-    // Claude models that removed sampling parameters (Opus 4.7+, Fable 5, Mythos 5,
-    // Opus 5, Sonnet 5, Haiku 5.5) reject them with HTTP 400, including via proxies.
-    const claudeCaps = resolveClaudeModelCapabilities(model);
-    if (claudeCaps.noSampling) {
-        delete generate_data.temperature;
-        delete generate_data.top_p;
-        delete generate_data.top_k;
-        delete generate_data.frequency_penalty;
-        delete generate_data.presence_penalty;
-        // Keep reasoning_effort for the native Claude source, where the backend maps it to
-        // adaptive thinking; proxies may translate it into a thinking budget that these models reject.
-        if (settings.chat_completion_source !== chat_completion_sources.CLAUDE) {
-            delete generate_data.reasoning_effort;
-        }
-    }
-
-    if ([chat_completion_sources.MAKERSUITE, chat_completion_sources.VERTEXAI].includes(settings.chat_completion_source)) {
-        const geminiCaps = resolveGeminiModelCapabilities(model);
-        if (generate_data.request_images && geminiCaps.imageOutput === 'unsupported') {
-            generate_data.request_images = false;
-        }
-        const hasNativeFunctionTools = !isPlainTextTools
-            && Array.isArray(generate_data.tools)
-            && generate_data.tools.some(tool => tool?.type === 'function');
-        if (generate_data.enable_web_search) {
-            if (geminiCaps.googleSearch === 'unsupported'
-                || (hasNativeFunctionTools && geminiCaps.combineBuiltinAndFunctionTools === 'unsupported')) {
-                generate_data.enable_web_search = false;
-            }
-        }
-    }
+    // Reconcile sticky UI feature toggles on Gemini/Vertex before dispatch so leaving
+    // "Request inline images" or "Web search" checked across model switches does not
+    // trigger a protocol conflict error. Wire-parameter stripping & clamping run
+    // authoritatively on the backend via `normalizeChatRequest`.
+    reconcileGeminiStickyToggles(generate_data, { plainTextTools: isPlainTextTools });
 
     if (jsonSchema) {
         generate_data.json_schema = jsonSchema;
@@ -4418,6 +4242,8 @@ export function isChatCompletionResponseEmpty(data, chatCompletionSource = null)
  *   installed by third-party scripts (non-streaming tool-call consumption
  *   hooks, etc.) transform the payload. The empty-response peek inside
  *   the fetcher parses a clone and must never feed the caller.
+ * @property {string} requestId Correlation ID sent in the request payload and
+ *   header so WS metadata lookup survives header-stripping fetch wrappers.
  */
 
 /**
@@ -4457,17 +4283,35 @@ async function postChatCompletionGenerateRequest(requestBody, signal, {
         ? { ...requestBodyWithTimeout, network_proxy: networkProxy }
         : requestBodyWithTimeout;
 
+    let activeRequestId = '';
     const response = await withProfileRetry(async () => {
         const preparedPayload = unescapeMacroBracesInRequestData(requestBodyWithProxy);
         if (typeof onPreparedRequest === 'function') {
             onPreparedRequest({ requestApi: 'openai', payload: JSON.parse(JSON.stringify(preparedPayload)) });
         }
+        const existingJobId = String(preparedPayload?.luker_generation?.job_id || '').trim();
+        const correlationRequestId = existingJobId || uuidv4();
+        activeRequestId = correlationRequestId;
+        const outboundPayload = existingJobId
+            ? preparedPayload
+            : {
+                ...preparedPayload,
+                luker_generation: {
+                    ...(preparedPayload?.luker_generation || {}),
+                    job_id: correlationRequestId,
+                },
+            };
         const r = await fetch('/api/backends/chat-completions/generate', {
             method: 'POST',
-            body: JSON.stringify(preparedPayload),
-            headers: { ...getRequestHeaders(), ...sessionHeaders },
+            body: JSON.stringify(outboundPayload),
+            headers: {
+                ...getRequestHeaders(),
+                ...sessionHeaders,
+                'x-luker-request-id': correlationRequestId,
+            },
             signal,
         });
+        bindLukerResponseMeta(r, correlationRequestId);
         if (!shouldDetectEmpty || !r.ok) return r;
 
         // Clone and await body completion FIRST so the WS `meta` frame (emitted
@@ -4485,7 +4329,7 @@ async function postChatCompletionGenerateRequest(requestBody, signal, {
         // its authoritative out-of-band WS meta instead of inspecting Attempt 1's
         // raw HTTP body (which may have been repaired by a backend retry or
         // explicitly rejected with a parse/abort/network error).
-        const ptMeta = getLukerResponseMeta(r)?.plain_text_function_call;
+        const ptMeta = getLukerResponseMeta(r, correlationRequestId)?.plain_text_function_call;
         if (ptMeta?.enabled) {
             if (ptMeta.status === 'parsed'
                 || ptMeta.status === 'parse_failed'
@@ -4535,7 +4379,7 @@ async function postChatCompletionGenerateRequest(requestBody, signal, {
         throw err;
     }
 
-    return { response };
+    return { response, requestId: activeRequestId };
 }
 
 /**
@@ -4607,7 +4451,7 @@ async function sendOpenAIRequest(type, messages, signal, {
         const canonicalLlmPresetName = resolveExistingOpenAIPresetName(requestedLlmPresetName);
         if (canonicalLlmPresetName) {
             const presetIndex = openai_setting_names?.[canonicalLlmPresetName];
-            const presetBody = Number.isInteger(presetIndex) ? openai_settings?.[presetIndex] : null;
+            const presetBody = Number.isInteger(presetIndex) ? peekPresetSlot(openai_settings, presetIndex) : null;
             if (!presetBody || typeof presetBody !== 'object') {
                 await ensureOpenAIPresetHydrated(canonicalLlmPresetName, { signal });
             }
@@ -4633,6 +4477,8 @@ async function sendOpenAIRequest(type, messages, signal, {
         promptNames,
         plainTextFunctionCalling: usePromptXmlFunctionCalls,
     });
+    const stickyRequestImages = Boolean(generate_data.request_images);
+    const stickyWebSearch = Boolean(generate_data.enable_web_search);
     const shouldRunChatCompletionHooks = requestScope !== 'extension_internal';
     if (shouldRunChatCompletionHooks) {
         await eventSource.emit(event_types.CHAT_COMPLETION_SETTINGS_READY, generate_data);
@@ -4644,6 +4490,13 @@ async function sendOpenAIRequest(type, messages, signal, {
     // configured format-correction retries) entirely to the backend runner via
     // the internal `luker_plain_text_tools` envelope (stripped before upstream).
     const plainTextActive = usePromptXmlFunctionCalls && Array.isArray(requestBody.tools) && requestBody.tools.length > 0;
+    // Re-reconcile sticky UI toggles after CHAT_COMPLETION_SETTINGS_READY hooks
+    // in case a hook injected native function tools or overrode the model/source.
+    reconcileGeminiStickyToggles(requestBody, {
+        plainTextTools: plainTextActive,
+        reconcileRequestImages: stickyRequestImages,
+        reconcileWebSearch: stickyWebSearch,
+    });
     const replyPreview = resolveStreamingToolReplyTarget({
         requestBody,
         requestSettings,
@@ -4717,7 +4570,7 @@ async function sendOpenAIRequest(type, messages, signal, {
             });
         }
     }
-    const { response } = await postChatCompletionGenerateRequest(requestBody, signal, {
+    const { response, requestId: responseRequestId } = await postChatCompletionGenerateRequest(requestBody, signal, {
         apiPresetName,
         transientSessionId,
         onPreparedRequest,
@@ -4766,7 +4619,7 @@ async function sendOpenAIRequest(type, messages, signal, {
                     }
                 }
                 if (plainTextActive) {
-                    const ptMeta = getLukerResponseMeta(response)?.plain_text_function_call || null;
+                    const ptMeta = getLukerResponseMeta(response, responseRequestId)?.plain_text_function_call || null;
                     try {
                         data = applyBackendPlainTextResultToNonStreamData(data, ptMeta);
                         if (ptMeta?.enabled && (ptMeta.status === 'parsed' || (ptMeta.replacedTurn && typeof ptMeta.replacedTurn === 'object'))) {
@@ -4917,7 +4770,7 @@ async function sendOpenAIRequest(type, messages, signal, {
             // flashes into the chat bubble while streaming. Parsing, validation,
             // and retries run exclusively on the backend.
             let streamDisplayMask = null;
-            let latestPlainTextMeta = getLukerResponseMeta(response)?.plain_text_function_call || null;
+            let latestPlainTextMeta = getLukerResponseMeta(response, responseRequestId)?.plain_text_function_call || null;
             const ensureDisplayMask = (ptMeta) => {
                 if (ptMeta && typeof ptMeta === 'object') {
                     latestPlainTextMeta = ptMeta;
@@ -4934,7 +4787,7 @@ async function sendOpenAIRequest(type, messages, signal, {
                     if (meta?.plain_text_function_call) {
                         ensureDisplayMask(meta.plain_text_function_call);
                     }
-                })
+                }, responseRequestId)
                 : () => {};
 
             let plainTextToolCallFinalized = false;
@@ -4943,7 +4796,7 @@ async function sendOpenAIRequest(type, messages, signal, {
                     return false;
                 }
                 plainTextToolCallFinalized = true;
-                const ptMeta = getLukerResponseMeta(response)?.plain_text_function_call || latestPlainTextMeta;
+                const ptMeta = getLukerResponseMeta(response, responseRequestId)?.plain_text_function_call || latestPlainTextMeta;
                 if (!ptMeta?.enabled || ptMeta.status === 'pending') {
                     throw new Error('Plain-text function call evaluation metadata was missing or incomplete.');
                 }
@@ -4992,60 +4845,7 @@ async function sendOpenAIRequest(type, messages, signal, {
                 }
                 return changed;
             };
-            const syncTurnIntoState = (turn) => {
-                let changed = false;
-                if (turn.signature && state.signature !== turn.signature) {
-                    state.signature = turn.signature;
-                    changed = true;
-                }
-                const syncArrayField = (key, incoming) => {
-                    if (!Array.isArray(incoming) || incoming.length === 0) return;
-                    const prevJson = Array.isArray(state[key]) && state[key].length > 0 ? JSON.stringify(state[key]) : '';
-                    const nextJson = JSON.stringify(incoming);
-                    if (prevJson !== nextJson) changed = true;
-                    state[key] = incoming;
-                };
-                syncArrayField('reasoningBlocks', turn.reasoningBlocks);
-                syncArrayField('reasoningDetails', turn.reasoningDetails);
-                syncArrayField('nativeParts', turn.nativeParts);
-                syncArrayField('nativeContentBlocks', turn.nativeContentBlocks);
-                syncArrayField('responsesOutputItems', turn.responsesOutputItems);
-                syncArrayField('citations', turn.citations);
-                if (turn.refusal && state.refusal !== turn.refusal) {
-                    state.refusal = turn.refusal;
-                    changed = true;
-                }
-                if (turn.usage) {
-                    if (JSON.stringify(state.usage) !== JSON.stringify(turn.usage)) changed = true;
-                    state.usage = turn.usage;
-                }
-                if (turn.finishReason && state.finishReason !== turn.finishReason) {
-                    state.finishReason = turn.finishReason;
-                    changed = true;
-                }
-                if (turn.nativeFinishReason && state.nativeFinishReason !== turn.nativeFinishReason) {
-                    state.nativeFinishReason = turn.nativeFinishReason;
-                    changed = true;
-                }
-                if (turn.stopSequence && state.stopSequence !== turn.stopSequence) {
-                    state.stopSequence = turn.stopSequence;
-                    changed = true;
-                }
-                if (turn.stopDetails && JSON.stringify(state.stopDetails) !== JSON.stringify(turn.stopDetails)) {
-                    state.stopDetails = turn.stopDetails;
-                    changed = true;
-                }
-                if (Array.isArray(turn.toolCalls) && turn.toolCalls.length > 0) {
-                    const prevJson = Array.isArray(toolCalls[0]) ? JSON.stringify(toolCalls[0]) : '';
-                    const nextJson = JSON.stringify(turn.toolCalls);
-                    if (prevJson !== nextJson) changed = true;
-                    toolCalls[0] = turn.toolCalls;
-                }
-                if (syncToolSignaturesFromTurn(turn)) {
-                    changed = true;
-                }
-                return changed;
-            };
+            const syncTurnIntoState = (turn) => syncParsedTurnIntoStreamState(state, toolCalls, turn);
             const getToolCallPreview = () => {
                 if (!replyPreview || previewSuperseded) {
                     return undefined;
@@ -5124,7 +4924,7 @@ async function sendOpenAIRequest(type, messages, signal, {
 
                     let frameDelta;
                     try {
-                        frameDelta = streamParser.feedFrame(rawData, value.event);
+                        frameDelta = streamParser.feedFrame(rawData, getSseEventName(value));
                     } catch (err) {
                         if (err instanceof ProtocolParseError && err.stage === 'provider_error') {
                             tryParseStreamingError(response, rawData);
@@ -5164,6 +4964,9 @@ async function sendOpenAIRequest(type, messages, signal, {
                         } else {
                             text += frameDelta.refusalDelta;
                         }
+                    }
+                    if (frameDelta.usageDelta) {
+                        state.usage = frameDelta.usageDelta;
                     }
                     if (frameDelta.hasMetadataUpdate) {
                         syncTurnIntoState(streamParser.getSnapshot());
@@ -5222,7 +5025,7 @@ async function sendOpenAIRequest(type, messages, signal, {
             }
 
             if (plainTextActive) {
-                const ptMeta = getLukerResponseMeta(response)?.plain_text_function_call || null;
+                const ptMeta = getLukerResponseMeta(response, responseRequestId)?.plain_text_function_call || null;
                 try {
                     data = applyBackendPlainTextResultToNonStreamData(data, ptMeta);
                 } catch (err) {
@@ -5723,6 +5526,7 @@ class Message {
     async addImage(image) {
         this.content = this.ensureContentIsArray();
         const isDataUrl = isDataURL(image);
+        const rawImageUrl = isDataUrl ? '' : String(image || '');
         if (!isDataUrl) {
             try {
                 const response = await fetch(image, { method: 'GET', cache: 'force-cache' });
@@ -5739,28 +5543,11 @@ class Message {
         // already present in `this.native_parts` when targeting Gemini so
         // `convertGooglePrompt` can replay verbatim per-Part `thoughtSignature`s
         // without canvas re-encoding mismatch (e.g. 2K/4K PNG outputs > 2 MiB).
-        const normalizeImageMime = (mime) => {
-            const lower = String(mime || '').toLowerCase();
-            return lower === 'image/jpg' ? 'image/jpeg' : lower;
-        };
         const isGeminiSource = oai_settings.chat_completion_source === chat_completion_sources.MAKERSUITE
             || oai_settings.chat_completion_source === chat_completion_sources.VERTEXAI;
         const matchesNativeGeminiImage = isGeminiSource
             && this.role === 'assistant'
-            && Array.isArray(this.native_parts)
-            && (() => {
-                const match = /^data:([^;]+);base64,(.*)$/s.exec(image);
-                if (!match) return false;
-                const rawMime = normalizeImageMime(match[1]);
-                const rawData = match[2];
-                return this.native_parts.some((p) => {
-                    if (!p || p.thought) return false;
-                    const inline = p.inlineData ?? p.inline_data;
-                    if (!inline) return false;
-                    return normalizeImageMime(inline.mimeType ?? inline.mime_type) === rawMime
-                        && String(inline.data ?? '') === rawData;
-                });
-            })();
+            && matchesNativePartsImageRef(this.native_parts, { url: rawImageUrl, dataUrl: image });
 
         if (!matchesNativeGeminiImage) {
             image = await this.compressImage(image);
@@ -6497,6 +6284,7 @@ export function hydrateOpenAIPresetData(data = {}, options = {}) {
         nextNamesInput: data.openai_setting_names,
         nextBodiesInput: data.openai_settings,
         preserveExisting: options?.preserveExisting === true,
+        lazy: { apiId: 'openai', loadSync: readPresetDocumentSync },
     });
     openai_setting_names = hydrated.names;
     openai_settings = hydrated.bodies;
@@ -6579,7 +6367,7 @@ function loadOpenAISettings(data, settings) {
     }
 
     const activePresetIndex = openai_setting_names?.[oai_settings.preset_settings_openai];
-    const activePresetBody = Number.isInteger(activePresetIndex) ? openai_settings?.[activePresetIndex] : null;
+    const activePresetBody = Number.isInteger(activePresetIndex) ? peekPresetSlot(openai_settings, activePresetIndex) : null;
     if (wasCharacterBoundSession && activePresetBody && typeof activePresetBody === 'object') {
         // When the previous session ended on a character-bound preset, settings.json
         // holds that card slot's fields and extensions (including regex_scripts).
@@ -6976,8 +6764,9 @@ function getCurrentPresetBodyForBinding() {
 
     const currentPreset = String(oai_settings.preset_settings_openai ?? '').trim();
     const presetIndex = openai_setting_names?.[currentPreset];
-    if (Number.isInteger(presetIndex) && openai_settings[presetIndex]) {
-        return structuredClone(openai_settings[presetIndex]);
+    const currentBody = Number.isInteger(presetIndex) ? peekPresetSlot(openai_settings, presetIndex) : null;
+    if (currentBody) {
+        return structuredClone(currentBody);
     }
 
     return getChatCompletionPreset(oai_settings, { includeConnectionFields: false });
@@ -7230,14 +7019,17 @@ async function bindCurrentChatCompletionPresetToCharacter(characterId = this_chi
     // OVERWRITING the card copy, not creating a new one. Otherwise the
     // additive Bind is what they expect.
     const existing = getCharacterBoundPreset(character, currentPreset);
+    const characterName = getCharacterName(character);
+    const escapedCharacterName = escapeHtml(characterName);
+    const escapedPresetName = escapeHtml(currentPreset);
     const confirmation = existing
         ? await Popup.show.confirm(
             t`Bind Character Preset`,
-            t`Preset '${currentPreset}' is already bound to '${character.name}'. Overwrite the card copy?`,
+            t`Preset '${escapedPresetName}' is already bound to '${escapedCharacterName}'. Overwrite the card copy?`,
         )
         : await Popup.show.confirm(
             t`Bind Character Preset`,
-            t`Bind current chat completion preset '${currentPreset}' to character '${character.name}'?`,
+            t`Bind current chat completion preset '${escapedPresetName}' to character '${escapedCharacterName}'?`,
         );
 
     if (!confirmation) {
@@ -7260,7 +7052,7 @@ async function bindCurrentChatCompletionPresetToCharacter(characterId = this_chi
         toastr.error(t`Failed to bind character preset.`);
         return;
     }
-    toastr.success(t`Bound preset '${currentPreset}' to '${character.name}'.`, t`Character Preset Bound`);
+    toastr.success(t`Bound preset '${escapedPresetName}' to '${escapedCharacterName}'.`, t`Character Preset Bound`);
     await maybeApplyCharacterBoundPreset();
 }
 
@@ -7301,9 +7093,11 @@ async function clearCharacterBoundChatCompletionPreset(characterId = this_chid) 
     // presets[]). There is nothing to salvage in that case — the binding
     // is a plain name reference to a global preset the user retains
     // control of. Just confirm and wipe.
+    const characterName = getCharacterName(character);
+    const escapedCharacterName = escapeHtml(characterName);
     const confirmation = await Popup.show.confirm(
         t`Clear Character Preset`,
-        t`Clear ALL bound chat completion presets from '${character.name}'?`,
+        t`Clear ALL bound chat completion presets from '${escapedCharacterName}'?`,
     );
 
     if (!confirmation) {
@@ -7317,7 +7111,7 @@ async function clearCharacterBoundChatCompletionPreset(characterId = this_chid) 
         toastr.error(t`Failed to clear character preset.`);
         return;
     }
-    toastr.success(t`Cleared all bound presets from '${character.name}'.`, t`Character Preset Cleared`);
+    toastr.success(t`Cleared all bound presets from '${escapedCharacterName}'.`, t`Character Preset Cleared`);
     await maybeApplyCharacterBoundPreset();
 }
 
@@ -7339,7 +7133,7 @@ function getActiveOpenAIPresetBody() {
         return ghost.body;
     }
     const presetIndex = openai_setting_names?.[oai_settings.preset_settings_openai];
-    const presetBody = Number.isInteger(presetIndex) ? openai_settings?.[presetIndex] : null;
+    const presetBody = Number.isInteger(presetIndex) ? peekPresetSlot(openai_settings, presetIndex) : null;
     return presetBody && typeof presetBody === 'object' ? presetBody : null;
 }
 
@@ -7597,7 +7391,7 @@ async function saveOpenAIPresetBody(name, presetBody, triggerUi = true) {
     const existingName = findCanonicalNameInList(Object.keys(openai_setting_names || {}), data.name);
     if (existingName) {
         const value = openai_setting_names[existingName];
-        openai_settings[value] = mergeStoredOpenAIPreset(openai_settings[value], structuredClone(presetBody));
+        openai_settings[value] = mergeStoredOpenAIPreset(peekPresetSlot(openai_settings, value), structuredClone(presetBody));
 
         if (triggerUi) {
             oai_settings.preset_settings_openai = existingName;
@@ -7862,14 +7656,11 @@ async function onExportPresetClick() {
         }
         preset = hit.preset;
     } else {
-        preset = getOpenAIPresetByName(presetName);
-        if (!preset) {
-            try {
-                preset = await ensureOpenAIPresetHydrated(presetName);
-            } catch (error) {
-                console.error(`Failed to hydrate preset "${presetName}" for export`, error);
-                preset = null;
-            }
+        try {
+            preset = await ensureOpenAIPresetHydrated(presetName);
+        } catch (error) {
+            console.error(`Failed to hydrate preset "${presetName}" for export`, error);
+            preset = null;
         }
         if (!preset || typeof preset !== 'object') {
             toastr.error(t`Failed to resolve preset for export`);
@@ -7964,7 +7755,7 @@ async function onDeletePresetClick() {
 
     const nameToDelete = oai_settings.preset_settings_openai;
     let value = openai_setting_names[nameToDelete];
-    if (Number.isInteger(value) && !openai_settings[value]) {
+    if (Number.isInteger(value) && !peekPresetSlot(openai_settings, value)) {
         try {
             await ensureOpenAIPresetHydrated(nameToDelete);
         } catch (error) {
@@ -7972,9 +7763,12 @@ async function onDeletePresetClick() {
         }
         value = openai_setting_names[nameToDelete];
     }
-    const presetBodyToDelete = structuredClone(openai_settings[value] || {});
+    const presetBodyToDelete = structuredClone(peekPresetSlot(openai_settings, value) || {});
     $(`#settings_preset_openai option[value="${value}"]`).remove();
     delete openai_setting_names[oai_settings.preset_settings_openai];
+    if (Number.isInteger(value)) {
+        setPresetSlotHydrated(openai_settings, value, undefined);
+    }
     oai_settings.preset_settings_openai = null;
     oai_settings.global_preset_settings_openai = '';
     oai_settings.character_bound_preset_active = false;
@@ -8266,7 +8060,7 @@ export function getPresetApplicationPromise() {
 function getCachedOpenAIPresetClone(presetName) {
     const canonical = resolveExistingOpenAIPresetName(presetName) || String(presetName ?? '').trim();
     const idx = openai_setting_names?.[canonical];
-    const entry = Number.isInteger(idx) ? openai_settings?.[idx] : null;
+    const entry = Number.isInteger(idx) ? peekPresetSlot(openai_settings, idx) : null;
     if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
         return structuredClone(entry);
     }
@@ -8281,7 +8075,7 @@ export async function ensureOpenAIPresetHydrated(presetName, { signal } = {}) {
 
     const canonicalBefore = resolveExistingOpenAIPresetName(requested) || requested;
     const existingIdx = openai_setting_names?.[canonicalBefore];
-    const existingBody = Number.isInteger(existingIdx) ? openai_settings?.[existingIdx] : null;
+    const existingBody = Number.isInteger(existingIdx) ? peekPresetSlot(openai_settings, existingIdx) : null;
     if (existingBody && typeof existingBody === 'object' && !Array.isArray(existingBody)) {
         return existingBody;
     }
@@ -8298,7 +8092,7 @@ export async function ensureOpenAIPresetHydrated(presetName, { signal } = {}) {
         idx = openai_settings.length - 1;
         openai_setting_names[canonicalAfter] = idx;
     } else {
-        const current = openai_settings?.[idx];
+        const current = peekPresetSlot(openai_settings, idx);
         if (!current || typeof current !== 'object' || Array.isArray(current)) {
             openai_settings[idx] = structuredClone(fetched);
         }
@@ -8516,85 +8310,24 @@ function onSettingsPresetChange(event) {
 }
 
 /**
- * Get the maximum context size for the OpenAI model
- * @param {string} value Model identifier
- * @returns {number} Maximum context size in tokens
- */
-function getMaxContextOpenAI(value) {
-    if (oai_settings.max_context_unlocked) {
-        return unlocked_max;
-    }
-
-    /** @type {[RegExp, number][]} */
-    const contextMap = [
-        [/^gpt-6/, max_1050k],
-        [/^gpt-5\.6/, max_1050k],
-        [/^gpt-5\.[45]/, max_1mil],
-        [/^gpt-5/, max_400k],
-        [/gpt-4\.1/, max_1mil],
-        [/gpt-audio/, max_128k],
-        [/^o1/, max_128k],
-        [/^o[34]/, max_200k],
-        [/chatgpt-4o-latest|gpt-4-turbo|gpt-4o|gpt-4-1106|gpt-4-0125|gpt-4-vision/, max_128k],
-        [/gpt-3\.5-turbo-1106/, max_16k],
-        [/^(gpt-4|gpt-4-0314|gpt-4-0613)$/, max_8k],
-        [/^(gpt-4-32k|gpt-4-32k-0314|gpt-4-32k-0613)$/, max_32k],
-        [/gpt-realtime/, max_32k],
-        [/^(gpt-3\.5-turbo-16k|gpt-3\.5-turbo-16k-0613)$/, max_16k],
-        [/^code-davinci-002$/, max_8k],
-        [/^(text-curie-001|text-babbage-001|text-ada-001)$/, max_2k],
-        [/gpt-3/, max_4k],
-    ];
-
-    for (const [regex, max] of contextMap) {
-        if (regex.test(value)) {
-            return max;
-        }
-    }
-
-    // Safe default for most modern models
-    return max_128k;
-}
-
-/**
- * Get the maximum context size for Gemini models based on model identifier and optional model list.
+ * Get the maximum context size for a source/model via the unified capability table
+ * and dynamic model list metadata.
+ * @param {string} source Chat completion source
  * @param {string} model Model identifier
  * @param {boolean} isUnlocked Whether context limits are unlocked
+ * @param {number} [defaultWindow] Fallback context window when neither dynamic list nor table specifies one
  * @returns {number} Maximum context size in tokens
  */
-function getGeminiMaxContext(model, isUnlocked) {
+function getCapabilityMaxContext(source, model, isUnlocked, defaultWindow = max_128k) {
     if (isUnlocked) {
         return unlocked_max;
     }
 
-    if (Array.isArray(model_list) && model_list.length > 0) {
-        const contextLength = model_list.find((record) => record.id === model)?.inputTokenLimit;
-        if (Number.isFinite(contextLength) && contextLength > 0) {
-            return contextLength;
-        }
-    }
-
-    /** @type {[RegExp, number][]} */
-    const contextMap = [
-        [/gemini-2\.5-flash-image/, max_32k],
-        [/gemini-nano-banana|gemini-3\.1-flash-lite-image|gemini-3\.1-flash-image/, max_128k],
-        [/gemini-3-pro-image/, max_64k],
-        [/gemini-(?:3[.\d]*|2\.(?:5|0))-(pro|flash)/, max_1mil],
-        [/gemini-4/, max_1mil],
-        [/(gemini-exp|learnlm-2\.0-flash|gemini-robotics)/, max_1mil],
-        [/gemma-3-27b-it/, max_128k],
-        [/gemma-3n-e4b-it/, max_8k],
-        [/gemma-3/, max_32k],
-        [/gemma-4/, max_256k],
-    ];
-
-    for (const [regex, max] of contextMap) {
-        if (regex.test(model)) {
-            return max;
-        }
-    }
-
-    return max_128k;
+    return resolveModelContextWindow(model, {
+        source,
+        modelList: model_list,
+        defaultWindow,
+    });
 }
 
 /**
@@ -8610,11 +8343,7 @@ function getGeminiMaxTemp(model) {
         }
     }
 
-    if (/(vision|ultra|gemma)/.test(model)) {
-        return 1.0;
-    }
-
-    return 2.0;
+    return resolveModelCapabilities(model, { source: chat_completion_sources.MAKERSUITE }).bounds.temperature?.max ?? 2.0;
 }
 
 /**
@@ -8624,101 +8353,7 @@ function getGeminiMaxTemp(model) {
  * @returns {number} Maximum context size in tokens
  */
 function getMistralMaxContext(model, isUnlocked) {
-    if (isUnlocked) {
-        return unlocked_max;
-    }
-
-    if (Array.isArray(model_list) && model_list.length > 0) {
-        const contextLength = model_list.find((record) => record.id === model)?.max_context_length;
-        if (contextLength) {
-            return contextLength;
-        }
-    }
-
-    // Return context size if model found, otherwise default to 32k
-    return max_32k;
-}
-
-/**
- * Get the maximum context size for the Groq model
- * @param {string} model Model identifier
- * @param {boolean} isUnlocked Whether context limits are unlocked
- * @returns {number} Maximum context size in tokens
- */
-function getGroqMaxContext(model, isUnlocked) {
-    if (isUnlocked) {
-        return unlocked_max;
-    }
-
-    if (Array.isArray(model_list) && model_list.length > 0) {
-        const contextLength = model_list.find((record) => record.id === model)?.context_window;
-        if (contextLength) {
-            return contextLength;
-        }
-    }
-
-    const contextMap = {
-        'gemma2-9b-it': max_8k,
-        'llama-3.3-70b-versatile': max_128k,
-        'llama-3.1-8b-instant': max_128k,
-        'llama3-70b-8192': max_8k,
-        'llama3-8b-8192': max_8k,
-        'llama-guard-3-8b': max_8k,
-        'mixtral-8x7b-32768': max_32k,
-        'deepseek-r1-distill-llama-70b': max_128k,
-        'llama-3.3-70b-specdec': max_8k,
-        'llama-3.2-1b-preview': max_128k,
-        'llama-3.2-3b-preview': max_128k,
-        'llama-3.2-11b-vision-preview': max_128k,
-        'llama-3.2-90b-vision-preview': max_128k,
-        'qwen-2.5-32b': max_128k,
-        'deepseek-r1-distill-qwen-32b': max_128k,
-        'deepseek-r1-distill-llama-70b-specdec': max_128k,
-        'mistral-saba-24b': max_32k,
-        'meta-llama/llama-4-scout-17b-16e-instruct': max_128k,
-        'meta-llama/llama-4-maverick-17b-128e-instruct': max_128k,
-        'compound-beta': max_128k,
-        'compound-beta-mini': max_128k,
-        'qwen/qwen3-32b': max_128k,
-    };
-
-    // Return context size if model found, otherwise default to 128k
-    return Object.entries(contextMap).find(([key]) => model.includes(key))?.[1] || max_128k;
-}
-
-/**
- * Get the maximum context size for the Z.AI model
- * @param {string} model Model identifier
- * @param {boolean} isUnlocked If context limits are unlocked
- * @returns {number} Maximum context size in tokens
- */
-function getZaiMaxContext(model, isUnlocked) {
-    if (isUnlocked) {
-        return unlocked_max;
-    }
-
-    const contextMap = {
-        'glm-5.2': max_1mil,
-        'glm-5.1': max_200k,
-        'glm-5-turbo': max_200k,
-        'glm-5v-turbo': max_200k,
-        'glm-5': max_200k,
-        'glm-4.7': max_200k,
-        'glm-4.7-flash': max_200k,
-        'glm-4.7-flashx': max_200k,
-        'glm-4.6v': max_128k,
-        'glm-4.6v-flash': max_128k,
-        'glm-4.6v-flashx': max_128k,
-        'glm-4.6': max_200k,
-        'glm-4.5': max_128k,
-        'glm-4-32b-0414-128k': max_128k,
-        'glm-4.5-air': max_128k,
-        'glm-4.5v': max_64k,
-        'autoglm-phone-multilingual': max_64k,
-    };
-
-    // Return context size if model found, otherwise default to 128k
-    return Object.entries(contextMap).find(([key]) => model.includes(key))?.[1] || max_128k;
+    return getCapabilityMaxContext(chat_completion_sources.MISTRALAI, model, isUnlocked, max_32k);
 }
 
 /**
@@ -8773,46 +8408,6 @@ function getSiliconflowMaxContext(model, isUnlocked) {
         'zai-org/GLM-4.5-Air': max_128k,
         'zai-org/GLM-4.5V': max_64k,
         'zai-org/GLM-4.6': max_200k,
-    };
-
-    // Return context size if model found, otherwise default to 32k
-    return Object.entries(contextMap).find(([key]) => model.includes(key))?.[1] || max_32k;
-}
-
-/**
- * Get the maximum context size for the Moonshot model
- * @param {string} model Model identifier
- * @param {boolean} isUnlocked If context limits are unlocked
- * @returns {number} Maximum context size in tokens
- */
-function getMoonshotMaxContext(model, isUnlocked) {
-    if (isUnlocked) {
-        return unlocked_max;
-    }
-
-    if (Array.isArray(model_list) && model_list.length > 0) {
-        const modelInfo = model_list.find((record) => record.id === model);
-        if (modelInfo?.context_length) {
-            return modelInfo.context_length;
-        }
-    }
-
-    const contextMap = {
-        'moonshot-v1-8k': max_8k,
-        'moonshot-v1-32k': max_32k,
-        'moonshot-v1-128k': max_128k,
-        'moonshot-v1-auto': max_128k,
-        'moonshot-v1-8k-vision-preview': max_8k,
-        'moonshot-v1-32k-vision-preview': max_32k,
-        'moonshot-v1-128k-vision-preview': max_128k,
-        'kimi-k2-0711-preview': max_32k,
-        'kimi-latest': max_256k,
-        'kimi-thinking-preview': max_32k,
-        'kimi-k2.5': max_256k,
-        'kimi-k2-0905-preview': max_256k,
-        'kimi-k2-turbo-preview': max_256k,
-        'kimi-k2-thinking': max_256k,
-        'kimi-k2-thinking-turbo': max_256k,
     };
 
     // Return context size if model found, otherwise default to 32k
@@ -9140,7 +8735,7 @@ async function onModelChange() {
     }
 
     if ([chat_completion_sources.MAKERSUITE, chat_completion_sources.VERTEXAI].includes(oai_settings.chat_completion_source)) {
-        const contextSize = getGeminiMaxContext(value, oai_settings.max_context_unlocked);
+        const contextSize = getCapabilityMaxContext(oai_settings.chat_completion_source, value, oai_settings.max_context_unlocked, max_128k);
         const maxTemp = getGeminiMaxTemp(value);
         $('#openai_max_context').attr('max', contextSize);
         oai_settings.temp_openai = Math.min(maxTemp, oai_settings.temp_openai);
@@ -9175,9 +8770,7 @@ async function onModelChange() {
     }
 
     if (oai_settings.chat_completion_source == chat_completion_sources.CLAUDE) {
-        const claudeMaxContext = oai_settings.max_context_unlocked
-            ? unlocked_max
-            : resolveClaudeModelCapabilities(value).maxContextTokens;
+        const claudeMaxContext = getCapabilityMaxContext(chat_completion_sources.CLAUDE, value, oai_settings.max_context_unlocked, 200000);
         $('#openai_max_context').attr('max', claudeMaxContext);
 
         oai_settings.openai_max_context = Math.min(oai_settings.openai_max_context, Number($('#openai_max_context').attr('max')));
@@ -9190,7 +8783,7 @@ async function onModelChange() {
     }
 
     if ([chat_completion_sources.AZURE_OPENAI, chat_completion_sources.OPENAI].includes(oai_settings.chat_completion_source)) {
-        $('#openai_max_context').attr('max', getMaxContextOpenAI(value));
+        $('#openai_max_context').attr('max', getCapabilityMaxContext(oai_settings.chat_completion_source, value, oai_settings.max_context_unlocked, max_128k));
         oai_settings.openai_max_context = Math.min(oai_settings.openai_max_context, Number($('#openai_max_context').attr('max')));
         $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
 
@@ -9210,40 +8803,16 @@ async function onModelChange() {
     }
 
     if (oai_settings.chat_completion_source === chat_completion_sources.COHERE) {
-        if (oai_settings.max_context_unlocked) {
-            $('#openai_max_context').attr('max', unlocked_max);
-        } else if (['command-light-nightly', 'command-light', 'command'].includes(oai_settings.cohere_model)) {
-            $('#openai_max_context').attr('max', max_4k);
-        } else if (oai_settings.cohere_model.includes('command-r') || ['c4ai-aya-23', 'c4ai-aya-expanse-32b', 'command-nightly', 'command-a-vision-07-2025'].includes(oai_settings.cohere_model)) {
-            $('#openai_max_context').attr('max', max_128k);
-        } else if (['command-a-03-2025'].includes(oai_settings.cohere_model)) {
-            $('#openai_max_context').attr('max', max_256k);
-        } else if (['c4ai-aya-23-8b', 'c4ai-aya-expanse-8b'].includes(oai_settings.cohere_model)) {
-            $('#openai_max_context').attr('max', max_8k);
-        } else if (['c4ai-aya-vision-8b', 'c4ai-aya-vision-32b'].includes(oai_settings.cohere_model)) {
-            $('#openai_max_context').attr('max', max_16k);
-        } else {
-            $('#openai_max_context').attr('max', max_4k);
-        }
+        const cohereMaxContext = getCapabilityMaxContext(chat_completion_sources.COHERE, oai_settings.cohere_model, oai_settings.max_context_unlocked, max_128k);
+        $('#openai_max_context').attr('max', cohereMaxContext);
         oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
         $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
         $('#temp_openai').attr('max', claude_max_temp).val(oai_settings.temp_openai).trigger('input');
     }
 
     if (oai_settings.chat_completion_source === chat_completion_sources.PERPLEXITY) {
-        if (oai_settings.max_context_unlocked) {
-            $('#openai_max_context').attr('max', unlocked_max);
-        } else if (['sonar', 'sonar-reasoning', 'sonar-reasoning-pro', 'r1-1776'].includes(oai_settings.perplexity_model)) {
-            $('#openai_max_context').attr('max', 127000);
-        } else if (['sonar-pro'].includes(oai_settings.perplexity_model)) {
-            $('#openai_max_context').attr('max', 200000);
-        } else if (oai_settings.perplexity_model.includes('llama-3.1')) {
-            const isOnline = oai_settings.perplexity_model.includes('online');
-            const contextSize = isOnline ? 128 * 1024 - 4000 : 128 * 1024;
-            $('#openai_max_context').attr('max', contextSize);
-        } else {
-            $('#openai_max_context').attr('max', max_128k);
-        }
+        const perplexityMaxContext = getCapabilityMaxContext(chat_completion_sources.PERPLEXITY, oai_settings.perplexity_model, oai_settings.max_context_unlocked, max_128k);
+        $('#openai_max_context').attr('max', perplexityMaxContext);
         oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
         $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
         oai_settings.temp_openai = Math.min(oai_max_temp, oai_settings.temp_openai);
@@ -9251,7 +8820,7 @@ async function onModelChange() {
     }
 
     if (oai_settings.chat_completion_source == chat_completion_sources.GROQ) {
-        const maxContext = getGroqMaxContext(oai_settings.groq_model, oai_settings.max_context_unlocked);
+        const maxContext = getCapabilityMaxContext(chat_completion_sources.GROQ, oai_settings.groq_model, oai_settings.max_context_unlocked, max_128k);
         $('#openai_max_context').attr('max', maxContext);
         oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
         $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
@@ -9322,7 +8891,7 @@ async function onModelChange() {
     }
 
     if (oai_settings.chat_completion_source === chat_completion_sources.DEEPSEEK) {
-        const maxContext = oai_settings.max_context_unlocked ? unlocked_max : max_1mil;
+        const maxContext = getCapabilityMaxContext(chat_completion_sources.DEEPSEEK, oai_settings.deepseek_model, oai_settings.max_context_unlocked, 1000000);
         $('#openai_max_context').attr('max', maxContext);
         oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
         $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
@@ -9353,20 +8922,8 @@ async function onModelChange() {
     }
 
     if (oai_settings.chat_completion_source === chat_completion_sources.XAI) {
-        if (oai_settings.max_context_unlocked) {
-            $('#openai_max_context').attr('max', unlocked_max);
-        } else if (oai_settings.xai_model.includes('grok-2-vision')) {
-            $('#openai_max_context').attr('max', max_32k);
-        } else if (oai_settings.xai_model.includes('grok-4-fast')) {
-            $('#openai_max_context').attr('max', max_2mil);
-        } else if (oai_settings.xai_model.includes('grok-4')) {
-            $('#openai_max_context').attr('max', max_256k);
-        } else if (oai_settings.xai_model.includes('grok-code')) {
-            $('#openai_max_context').attr('max', max_256k);
-        } else {
-            // grok 2 and grok 3
-            $('#openai_max_context').attr('max', max_128k);
-        }
+        const xaiMaxContext = getCapabilityMaxContext(chat_completion_sources.XAI, oai_settings.xai_model, oai_settings.max_context_unlocked, max_128k);
+        $('#openai_max_context').attr('max', xaiMaxContext);
 
         oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
         $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
@@ -9408,7 +8965,7 @@ async function onModelChange() {
     }
 
     if (oai_settings.chat_completion_source === chat_completion_sources.MOONSHOT) {
-        const maxContext = getMoonshotMaxContext(oai_settings.moonshot_model, oai_settings.max_context_unlocked);
+        const maxContext = getCapabilityMaxContext(chat_completion_sources.MOONSHOT, oai_settings.moonshot_model, oai_settings.max_context_unlocked, max_32k);
         $('#openai_max_context').attr('max', maxContext);
         oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
         $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
@@ -9433,9 +8990,7 @@ async function onModelChange() {
     }
 
     if (oai_settings.chat_completion_source === chat_completion_sources.MINIMAX) {
-        const maxContext = oai_settings.max_context_unlocked
-            ? unlocked_max
-            : resolveMinimaxModelCapabilities(oai_settings.minimax_model).maxContextTokens;
+        const maxContext = getCapabilityMaxContext(chat_completion_sources.MINIMAX, oai_settings.minimax_model, oai_settings.max_context_unlocked, 204800);
         $('#openai_max_context').attr('max', maxContext);
         oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
         $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
@@ -9444,7 +8999,7 @@ async function onModelChange() {
     }
 
     if (oai_settings.chat_completion_source == chat_completion_sources.ZAI) {
-        const maxContext = getZaiMaxContext(oai_settings.zai_model, oai_settings.max_context_unlocked);
+        const maxContext = getCapabilityMaxContext(chat_completion_sources.ZAI, oai_settings.zai_model, oai_settings.max_context_unlocked, max_128k);
         $('#openai_max_context').attr('max', maxContext);
         oai_settings.openai_max_context = Math.min(Number($('#openai_max_context').attr('max')), oai_settings.openai_max_context);
         $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');

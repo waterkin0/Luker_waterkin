@@ -35,7 +35,8 @@ import { getContext } from './st-context.js';
 import { persistPreset } from './preset-persistence.js';
 import { readPresetDocument } from './named-resource-read.js';
 import { BULK_RESOURCE_READ_CONCURRENCY, mapWithConcurrency } from './util/concurrent-map.js';
-import { synthesizeCardBoundPresetList } from './util/preset-hydration.js';
+import { peekPresetSlot, removeLazyPresetSlot, setPresetSlotHydrated } from './util/lazy-preset-slots.js';
+import { getTrackedPresetApplicationPromise, synthesizeCardBoundPresetList } from './util/preset-hydration.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup } from './popup.js';
 import { context_presets, getContextSettings, power_user } from './power-user.js';
 import { reasoning_templates } from './reasoning.js';
@@ -805,6 +806,8 @@ class PresetManager {
         $(this.select).val(value).trigger('change');
         if (this.apiId === 'openai') {
             await getPresetApplicationPromise();
+        } else {
+            await getTrackedPresetApplicationPromise(this.apiId);
         }
     }
 
@@ -910,9 +913,11 @@ class PresetManager {
      * @param {boolean} [options.select=true] If true, the freshly saved preset becomes the active one when the list updates.
      */
     async savePreset(name, settings, { skipUpdate = false, select = true } = {}) {
-        if (settings !== undefined && (!settings || typeof settings !== 'object' || Array.isArray(settings))) {
-            const receivedType = settings === null ? 'null' : (Array.isArray(settings) ? 'array' : typeof settings);
-            const errorMessage = `Cannot save preset "${name}": settings payload must be an object (received ${receivedType})`;
+        if (settings !== undefined && (!settings || typeof settings !== 'object' || Array.isArray(settings) || settings._summary === true)) {
+            const receivedType = settings === null
+                ? 'null'
+                : (Array.isArray(settings) ? 'array' : (settings?._summary === true ? 'unhydrated summary stub' : typeof settings));
+            const errorMessage = `Cannot save preset "${name}": settings payload must be a hydrated object (received ${receivedType})`;
             console.error(errorMessage);
             throw new Error(errorMessage);
         }
@@ -1523,11 +1528,14 @@ class PresetManager {
             $(this.select).find(`option[value="${value}"]`).remove();
             const index = preset_names.indexOf(nameToDelete);
             preset_names.splice(index, 1);
-            presets.splice(index, 1);
+            removeLazyPresetSlot(presets, index);
         } else {
             const index = preset_names[nameToDelete];
             $(this.select).find(`option[value="${index}"]`).remove();
             delete preset_names[nameToDelete];
+            if (Number.isInteger(index)) {
+                setPresetSlotHydrated(presets, index, undefined);
+            }
         }
 
         this.removeDeletedPresetFromGroups(nameToDelete);
@@ -1743,7 +1751,7 @@ class PresetManager {
 
         // Otherwise, read from the preset by name
         const preset = this.getCompletionPresetByName(presetName);
-        if (!preset) {
+        if (!preset || preset._summary === true) {
             return null;
         }
 
@@ -1773,7 +1781,7 @@ class PresetManager {
         // Capture consumer-owned arguments and the original card before any
         // prerequisite yields. Synthetic read rows are never global save targets.
         path = Array.isArray(path) ? path.slice() : path;
-        value = cloneAsJsonWire(structuredClone(value));
+        value = cloneAsJsonWire(value);
         const id = Number(this_chid);
         const character = characters[id];
         const ref = isCharacterBoundOpenAIPreset ? decodeCardBoundOptionValue(selectedOption.val()) : null;
@@ -1788,7 +1796,7 @@ class PresetManager {
         let index = !target ? (Array.isArray(preset_names) ? preset_names.indexOf(presetName) : preset_names?.[presetName]) : -1;
         let hasIndex = !target && (Array.isArray(preset_names) ? index !== -1 : index !== undefined);
         const isPresetUnhydrated = (entry) => !entry || entry._summary === true;
-        if (hasIndex && isPresetUnhydrated(currentPresets[index])) {
+        if (hasIndex && isPresetUnhydrated(peekPresetSlot(currentPresets, index))) {
             let fetched = null;
             let hydrationError = null;
             try {
@@ -1798,8 +1806,7 @@ class PresetManager {
                 console.error(`[PresetManager] Failed to hydrate preset "${presetName}" before extension write:`, error);
             }
             // Always re-read live preset arrays after yielding so a concurrent
-            // background preload (warmPreloadFullSettings) is observed even if
-            // readPresetDocument failed.
+            // hydration is observed even if readPresetDocument failed.
             const latestRaw = this.getPresetListRaw();
             const latestIndex = Array.isArray(latestRaw.preset_names)
                 ? latestRaw.preset_names.indexOf(presetName)
@@ -1808,18 +1815,18 @@ class PresetManager {
             currentPresets = latestRaw.presets;
             index = latestIndex;
             hasIndex = latestHasIndex;
-            if (hasIndex && isPresetUnhydrated(currentPresets[index]) && fetched && typeof fetched === 'object' && !Array.isArray(fetched)) {
+            if (hasIndex && isPresetUnhydrated(peekPresetSlot(currentPresets, index)) && fetched && typeof fetched === 'object' && !Array.isArray(fetched)) {
                 const stamped = this.isKeyedApi() && !(typeof fetched.name === 'string' && fetched.name)
                     ? { ...structuredClone(fetched), name: presetName }
                     : structuredClone(fetched);
                 currentPresets[index] = stamped;
             }
-            if (hasIndex && isPresetUnhydrated(currentPresets[index]) && hydrationError) {
+            if (hasIndex && isPresetUnhydrated(peekPresetSlot(currentPresets, index)) && hydrationError) {
                 throw hydrationError;
             }
         }
-        const hasPreset = hasIndex && !isPresetUnhydrated(currentPresets[index]);
-        const invokedPreset = hasPreset ? currentPresets[index] : null;
+        const hasPreset = hasIndex && !isPresetUnhydrated(peekPresetSlot(currentPresets, index));
+        const invokedPreset = hasPreset ? peekPresetSlot(currentPresets, index) : null;
         const invokedIdentity = invokedPreset ? presetExtensionLineage.capture(invokedPreset) : null;
         let settingsSaved = false;
 
@@ -1860,17 +1867,21 @@ class PresetManager {
                 rollbackSettingsExtensions();
                 throw error;
             }
-            if (!outcome?.ok || outcome.status !== 'saved') {
+            const isSaved = Boolean(outcome?.ok) && outcome.status === 'saved';
+            const isDeferred = outcome?.status === 'deferred';
+            if (!isSaved && !isDeferred) {
                 rollbackSettingsExtensions();
                 throw new Error('Preset extension settings could not be saved');
             }
-            const settingsKey = { openai: 'oai_settings', novel: 'nai_settings', kobold: 'kai_settings', textgenerationwebui: 'textgenerationwebui_settings' }[this.apiId];
-            const acknowledged = settingsKey ? outcome.payload?.[settingsKey] : outcome.payload?.power_user?.[this.apiId];
-            if (!lodash.isEqual(acknowledged?.extensions, intendedExtensions)) {
-                rollbackSettingsExtensions();
-                throw new Error('Preset extension settings acknowledgement changed');
+            if (isSaved) {
+                const settingsKey = { openai: 'oai_settings', novel: 'nai_settings', kobold: 'kai_settings', textgenerationwebui: 'textgenerationwebui_settings' }[this.apiId];
+                const acknowledged = settingsKey ? outcome.payload?.[settingsKey] : outcome.payload?.power_user?.[this.apiId];
+                if (!lodash.isEqual(acknowledged?.extensions, intendedExtensions)) {
+                    rollbackSettingsExtensions();
+                    throw new Error('Preset extension settings acknowledgement changed');
+                }
+                settingsSaved = true;
             }
-            settingsSaved = true;
         }
 
         const markPostSettingsError = (error) => {
@@ -1913,7 +1924,7 @@ class PresetManager {
                 ? current.preset_names.indexOf(presetName)
                 : current.preset_names?.[presetName];
             const hasCurrentIndex = Array.isArray(current.preset_names) ? currentIndex !== -1 : currentIndex !== undefined;
-            const originalPreset = hasCurrentIndex ? current.presets[currentIndex] : null;
+            const originalPreset = hasCurrentIndex ? peekPresetSlot(current.presets, currentIndex) : null;
             if (!originalPreset) throw new Error('Preset collection changed');
             if (!presetExtensionLineage.owns(originalPreset, invokedIdentity)) throw new Error('Preset source replaced');
             const preset = structuredClone(originalPreset);
@@ -1926,7 +1937,7 @@ class PresetManager {
                 ? latest.preset_names.indexOf(presetName)
                 : latest.preset_names?.[presetName];
             const hasLatestIndex = Array.isArray(latest.preset_names) ? latestIndex !== -1 : latestIndex !== undefined;
-            if (!hasLatestIndex || latest.presets[latestIndex] !== originalPreset) throw new Error('Preset saved but target ownership changed');
+            if (!hasLatestIndex || peekPresetSlot(latest.presets, latestIndex) !== originalPreset) throw new Error('Preset saved but target ownership changed');
             latest.presets[latestIndex] = written;
             presetExtensionLineage.acknowledge(written, invokedIdentity);
         })();

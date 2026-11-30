@@ -233,8 +233,8 @@ export function createSettingsView(app, source, { onDirtyChange = null } = {}) {
         const field = fieldWrap(key, formField(label, selectInput(options, view.values[key], (value) => setValue(key, value))));
         if (help) {
             field.querySelector('.lw-field-label').append(renderFieldHelpButtonElement({
-                title: i18n(help.title),
-                bodyHtml: escapeHtml(i18n(help.body)),
+                title: help.title,
+                bodyHtml: escapeHtml(help.body),
             }));
         }
         return field;
@@ -544,7 +544,10 @@ export function createSettingsView(app, source, { onDirtyChange = null } = {}) {
                     [p.ANTop, 'Before Author\'s Note'], [p.ANBottom, 'After Author\'s Note'],
                     [p.EMTop, 'Before Example Messages'], [p.EMBottom, 'After Example Messages'],
                     [p.atDepth, 'At Chat Depth'],
-                ].map(([value, label]) => ({ value: String(value), label: i18n(label) })), { title: 'About Injection position', body: 'Injection position help body' }),
+                ].map(([value, label]) => ({ value: String(value), label: i18n(label) })), {
+                    title: i18n('About Injection position'),
+                    body: i18n('Memory Graph writes recalled memories and always-inject snapshots into managed world info entries for the main model. This setting controls where those entries are inserted (Before/After Character Definitions, Author\'s Note, Example Messages, or at a chat depth).'),
+                }),
                 atDepth ? fields(
                     number('recallInjectDepth', i18n('Injection depth'), 0, 10000),
                     pick('recallInjectRole', i18n('Injection role'), [
@@ -964,7 +967,7 @@ export function createSettingsView(app, source, { onDirtyChange = null } = {}) {
                     onAdvancedFieldMutated();
                 }, { className: 'ml-btn-ghost' })));
         }
-        return fieldWrap(field.key, formField(label, h('input', {
+        const control = formField(label, h('input', {
             class: 'ml-schema-input',
             type: 'number',
             min: field.min,
@@ -975,7 +978,14 @@ export function createSettingsView(app, source, { onDirtyChange = null } = {}) {
                 advanced[field.key] = event.target.value === '' ? '' : Number(event.target.value);
                 onAdvancedFieldMutated();
             },
-        })));
+        }));
+        if (field.help) {
+            control.querySelector('.lw-field-label').append(renderFieldHelpButtonElement({
+                title: i18n(field.help.title),
+                bodyHtml: escapeHtml(i18n(field.help.body)),
+            }));
+        }
+        return fieldWrap(field.key, control);
     }
 
     function technicalSection() {

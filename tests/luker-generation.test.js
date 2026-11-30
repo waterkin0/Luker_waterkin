@@ -895,7 +895,7 @@ describe('disconnect fallback persistence metadata', () => {
     });
 
     test.each(['fs', 'sqlite'])('persistGenerationJobIfUnacked creates solo and group chat backups on %s', async mode => {
-        const { flushChatBackups } = await import('../src/endpoints/chats.js');
+        const { flushChatBackups } = await import('../src/chats/backups.js');
         const tempRoot = (await currentScopeForResources().directory('luker-gen-fallback-backup')).path;
         const chatsDir = path.join(tempRoot, 'chats');
         const groupChatsDir = path.join(tempRoot, 'group_chats');

@@ -16,9 +16,15 @@ import { RateLimiterMemory, RateLimiterRes } from 'rate-limiter-flexible';
 import { getUserAvatar, toKey, getPasswordHash, getPasswordSalt, createBackupArchive, ensurePublicDirectoriesExist, toAvatarKey, getAccountVersion, getUserDirectories, getUserBackupTargets, normalizeUserBackupSelection } from '../users.js';
 import { SETTINGS_FILE, PUBLIC_DIRECTORIES, UPLOADS_DIRECTORY } from '../constants.js';
 import { checkForNewContent, CONTENT_TYPES } from './content-manager.js';
-import { invalidateRecentChatIndex } from './chats.js';
+import { invalidateRecentChatIndex } from '../chats/recent-index.js';
 import { invalidateLegacyThemeMigration } from '../themes/theme-migration.js';
 import { color, Cache, getConfigValue, ensureDirectory, hasGitMetadataSegment, isValidUrl, normalizeZipEntryPath, trimTrailingSlash } from '../util.js';
+import {
+    classifyExtensionGitPath,
+    hasNonCanonicalGitSegment,
+    readStreamUtf8,
+    sanitizeGitEntryContent,
+} from '../git/safe-git-archive.js';
 import { getIpAddress, retryAfter } from '../express-common.js';
 import { createLanMigrationOffer, LAN_MIGRATION_PATH_PREFIX } from '../lan-migration.js';
 import { listForUser, mergeReadIds } from '../announcements.js';
@@ -481,6 +487,9 @@ async function analyzeRestoreArchive(uploadPath, targetRoot, targetFiles, target
     /** @type {object|null} Parsed contents of `_engine_meta.json`, or null if the archive has no engine dump. */
     let engineMeta = null;
     const directoryAliases = buildRestoreDirectoryAliases(targetRoot, targetDirectories, targetFilteredDirectories);
+    const extensionRoots = categoryTargets
+        .filter(c => c.name === 'extensions' || c.name === 'globalExtensions')
+        .flatMap(c => c.directories);
     const reportAnalyzeProgress = typeof onProgress === 'function'
         ? (entryCount) => {
             try { onProgress({ phase: 'analyze', current: report.totalEntries, total: entryCount }); } catch { /* sink errors ignored */ }
@@ -586,16 +595,74 @@ async function analyzeRestoreArchive(uploadPath, targetRoot, targetFiles, target
                         return;
                     }
 
-                    if (hasGitMetadataSegment(entry.fileName) || hasGitMetadataSegment(normalized)) {
-                        report.rejectedEntries += 1;
-                        addRestoreReportSample(report, normalized, 'git_metadata_rejected');
+                    const commitTargetableEntry = (targetPath, category, extra = {}) => {
+                        report.fileEntries += 1;
+                        targetByNormalizedEntry.set(normalized, { targetPath, category, ...extra });
+                        report.targetableEntries += 1;
+                        if (category && report.categoryStats[category]) {
+                            report.categoryStats[category].targetableEntries += 1;
+                        }
+                        const now = Date.now();
+                        if (now - lastProgressAt >= 200) {
+                            lastProgressAt = now;
+                            reportAnalyzeProgress(entryCount);
+                        }
                         zipfile.readEntry();
+                    };
+
+                    if (hasGitMetadataSegment(entry.fileName) || hasGitMetadataSegment(normalized)) {
+                        if (hasNonCanonicalGitSegment(entry.fileName) || hasNonCanonicalGitSegment(normalized)) {
+                            report.rejectedEntries += 1;
+                            addRestoreReportSample(report, normalized, 'git_metadata_rejected');
+                            zipfile.readEntry();
+                            return;
+                        }
+
+                        const targetPath = resolveAllowedRestorePath(normalized, targetRoot, targetFiles, targetDirectories, directoryAliases, targetFilteredDirectories);
+                        const category = targetPath ? resolveRestoreCategoryByTargetPath(targetPath, categoryTargets) : '';
+                        const extRoot = targetPath && (category === 'extensions' || category === 'globalExtensions')
+                            ? extensionRoots.find(root => targetPath.startsWith(root + path.sep))
+                            : null;
+                        const relWithinExtRoot = extRoot ? toPosixRelativePath(extRoot, targetPath) : '';
+                        const gitMeta = relWithinExtRoot ? classifyExtensionGitPath(relWithinExtRoot) : { kind: 'reject' };
+
+                        if (!targetPath || !extRoot || gitMeta.kind === 'reject' || gitMeta.kind === 'normal') {
+                            report.rejectedEntries += 1;
+                            addRestoreReportSample(report, normalized, 'git_metadata_rejected');
+                            zipfile.readEntry();
+                            return;
+                        }
+
+                        if (gitMeta.kind === 'binary') {
+                            commitTargetableEntry(targetPath, category, { gitMeta });
+                            return;
+                        }
+
+                        zipfile.openReadStream(entry, async (streamErr, readStream) => {
+                            if (streamErr) {
+                                finish(streamErr);
+                                return;
+                            }
+                            try {
+                                const rawText = await readStreamUtf8(readStream);
+                                const sanitizedContent = sanitizeGitEntryContent(gitMeta.kind, rawText, gitMeta.gitRelPath);
+                                if (sanitizedContent === null) {
+                                    report.rejectedEntries += 1;
+                                    addRestoreReportSample(report, normalized, 'git_metadata_rejected');
+                                    zipfile.readEntry();
+                                    return;
+                                }
+                                commitTargetableEntry(targetPath, category, { gitMeta, sanitizedContent });
+                            } catch (sanitizeErr) {
+                                finish(sanitizeErr);
+                            }
+                        });
                         return;
                     }
 
-                    report.fileEntries += 1;
                     const targetPath = resolveAllowedRestorePath(normalized, targetRoot, targetFiles, targetDirectories, directoryAliases, targetFilteredDirectories);
                     if (!targetPath) {
+                        report.fileEntries += 1;
                         report.skippedEntries += 1;
                         addRestoreReportSample(report, normalized, 'path_not_in_selected_categories');
                         zipfile.readEntry();
@@ -603,17 +670,7 @@ async function analyzeRestoreArchive(uploadPath, targetRoot, targetFiles, target
                     }
 
                     const category = resolveRestoreCategoryByTargetPath(targetPath, categoryTargets);
-                    targetByNormalizedEntry.set(normalized, { targetPath, category });
-                    report.targetableEntries += 1;
-                    if (category && report.categoryStats[category]) {
-                        report.categoryStats[category].targetableEntries += 1;
-                    }
-                    const now = Date.now();
-                    if (now - lastProgressAt >= 200) {
-                        lastProgressAt = now;
-                        reportAnalyzeProgress(entryCount);
-                    }
-                    zipfile.readEntry();
+                    commitTargetableEntry(targetPath, category);
                 } catch (error) {
                     finish(error);
                 }
@@ -978,13 +1035,13 @@ async function restoreUserBackupArchive(uploadPath, directories, selection, mode
                             return;
                         }
 
-                        if (hasGitMetadataSegment(entry.fileName) || hasGitMetadataSegment(normalized)) {
+                        const targetMapping = analysis.targetByNormalizedEntry.get(normalized);
+                        if (!targetMapping) {
                             zipfile.readEntry();
                             return;
                         }
 
-                        const targetMapping = analysis.targetByNormalizedEntry.get(normalized);
-                        if (!targetMapping) {
+                        if ((hasGitMetadataSegment(entry.fileName) || hasGitMetadataSegment(normalized)) && !targetMapping.gitMeta) {
                             zipfile.readEntry();
                             return;
                         }
@@ -1021,6 +1078,42 @@ async function restoreUserBackupArchive(uploadPath, directories, selection, mode
                             }
                         }
 
+                        const finalizeWrittenEntry = async () => {
+                            const zipLastModified = typeof entry.getLastModDate === 'function'
+                                ? entry.getLastModDate()
+                                : null;
+                            if (zipLastModified instanceof Date && !Number.isNaN(zipLastModified.getTime())) {
+                                try {
+                                    await fsPromises.utimes(targetPath, zipLastModified, zipLastModified);
+                                } catch {
+                                    // Non-fatal: keep restored content even if timestamp restore fails.
+                                }
+                            }
+                            result.restoredCount += 1;
+                            if (targetMapping.category && result.preflight.categoryStats[targetMapping.category]) {
+                                result.preflight.categoryStats[targetMapping.category].restoredEntries += 1;
+                            }
+                            reportExtractProgress(false);
+                            zipfile.readEntry();
+                        };
+
+                        if (typeof targetMapping.sanitizedContent === 'string') {
+                            try {
+                                await fsPromises.chmod(targetPath, 0o644).catch(() => {});
+                                await fsPromises.writeFile(targetPath, targetMapping.sanitizedContent, { encoding: 'utf8', mode: 0o644 });
+                                await finalizeWrittenEntry();
+                            } catch (error) {
+                                result.failedCount += 1;
+                                if (targetMapping.category && result.preflight.categoryStats[targetMapping.category]) {
+                                    result.preflight.categoryStats[targetMapping.category].failedEntries += 1;
+                                }
+                                addRestoreReportSample(result.preflight, normalized, `write_failed:${error instanceof Error ? error.message : String(error)}`);
+                                reportExtractProgress(true);
+                                finish(error);
+                            }
+                            return;
+                        }
+
                         zipfile.openReadStream(entry, async (streamError, readStream) => {
                             if (streamError) {
                                 finish(streamError);
@@ -1030,22 +1123,7 @@ async function restoreUserBackupArchive(uploadPath, directories, selection, mode
                             try {
                                 await fsPromises.chmod(targetPath, 0o644).catch(() => {});
                                 await pipeline(readStream, fs.createWriteStream(targetPath, { mode: 0o644 }));
-                                const zipLastModified = typeof entry.getLastModDate === 'function'
-                                    ? entry.getLastModDate()
-                                    : null;
-                                if (zipLastModified instanceof Date && !Number.isNaN(zipLastModified.getTime())) {
-                                    try {
-                                        await fsPromises.utimes(targetPath, zipLastModified, zipLastModified);
-                                    } catch {
-                                        // Non-fatal: keep restored content even if timestamp restore fails.
-                                    }
-                                }
-                                result.restoredCount += 1;
-                                if (targetMapping.category && result.preflight.categoryStats[targetMapping.category]) {
-                                    result.preflight.categoryStats[targetMapping.category].restoredEntries += 1;
-                                }
-                                reportExtractProgress(false);
-                                zipfile.readEntry();
+                                await finalizeWrittenEntry();
                             } catch (error) {
                                 if (!readStream.destroyed) {
                                     readStream.on('error', () => {});
@@ -1646,7 +1724,7 @@ router.post('/restore-backup', async (request, response) => {
                 scratchCreds,
             },
         );
-        await invalidateRecentChatIndex(request);
+        await invalidateRecentChatIndex({ handle, directories });
         invalidateLegacyThemeMigration(handle);
 
         const payload = { mode, ...restoreResult };
@@ -1754,7 +1832,7 @@ router.post('/lan-migration/import', async (request, response) => {
             mode,
             { includeGlobalExtensions: isAdminUser, onProgress: stream?.onProgress, scratchCreds },
         );
-        await invalidateRecentChatIndex(request);
+        await invalidateRecentChatIndex({ handle, directories });
         invalidateLegacyThemeMigration(handle);
 
         const payload = {
@@ -1830,7 +1908,10 @@ router.post('/import/data-zip', async (request, response) => {
             uploadPath, request.user.directories, FULL_IMPORT_SELECTION, mode,
             { includeGlobalExtensions: false, scratchCreds },
         );
-        await invalidateRecentChatIndex(request);
+        await invalidateRecentChatIndex({
+            handle: request.user.profile.handle,
+            directories: request.user.directories,
+        });
         invalidateLegacyThemeMigration(request.user.profile.handle);
 
         return response.json({

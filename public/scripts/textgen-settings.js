@@ -32,7 +32,8 @@ import { attachStreamingResponseMeta } from './lib/response-meta-subscription.js
 import { getCurrentDreamGenModelTokenizer, getCurrentOpenRouterModelTokenizer, loadAphroditeModels, loadDreamGenModels, loadFeatherlessModels, loadGenericModels, loadInfermaticAIModels, loadLlamaCppModels, loadMancerModels, loadOllamaModels, loadOpenRouterModels, loadTabbyModels, loadTogetherAIModels, loadVllmModels, updateOpenRouterProvidersWarning } from './textgen-models.js';
 import { TOKENIZER_SUPPORTED_KEY, getEncodingTokenizerType, getTextTokens, getTokenizerBestMatch, tokenizers } from './tokenizers.js';
 import { AbortReason } from './util/AbortReason.js';
-import { hydrateOrderedPresetEntries } from './util/preset-hydration.js';
+import { peekPresetSlot, readPresetDocumentSync } from './util/lazy-preset-slots.js';
+import { hydrateOrderedPresetEntries, trackPresetApplication } from './util/preset-hydration.js';
 import { getSortableDelay, onlyUnique, arraysEqual, isObject } from './utils.js';
 
 export const textgen_types = {
@@ -338,6 +339,7 @@ export function hydrateTextGenPresetData(data = {}, options = {}) {
         nextNamesInput: data.textgenerationwebui_preset_names,
         nextBodiesInput: data.textgenerationwebui_presets,
         preserveExisting: options?.preserveExisting === true,
+        lazy: { apiId: 'textgenerationwebui', loadSync: readPresetDocumentSync },
     });
     textgenerationwebui_preset_names = hydrated.names;
     textgenerationwebui_presets = hydrated.bodies;
@@ -397,7 +399,7 @@ export async function ensureTextGenPresetHydrated(name, { signal } = {}) {
     const existingIdx = Array.isArray(textgenerationwebui_preset_names)
         ? textgenerationwebui_preset_names.indexOf(presetName)
         : -1;
-    const existing = existingIdx !== -1 ? textgenerationwebui_presets?.[existingIdx] : null;
+    const existing = existingIdx !== -1 ? peekPresetSlot(textgenerationwebui_presets, existingIdx) : null;
     if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
         return existing;
     }
@@ -410,7 +412,7 @@ export async function ensureTextGenPresetHydrated(name, { signal } = {}) {
         ? textgenerationwebui_preset_names.indexOf(presetName)
         : -1;
     if (idx !== -1) {
-        const current = textgenerationwebui_presets?.[idx];
+        const current = peekPresetSlot(textgenerationwebui_presets, idx);
         if (!current || typeof current !== 'object' || Array.isArray(current)) {
             textgenerationwebui_presets[idx] = fetched;
         }
@@ -421,7 +423,7 @@ export async function ensureTextGenPresetHydrated(name, { signal } = {}) {
 
 async function selectPreset(name) {
     const selectionToken = ++textGenPresetSelectionToken;
-    let preset = textgenerationwebui_presets[textgenerationwebui_preset_names.indexOf(name)];
+    let preset = peekPresetSlot(textgenerationwebui_presets, textgenerationwebui_preset_names.indexOf(name));
 
     if (!preset) {
         try {
@@ -429,15 +431,15 @@ async function selectPreset(name) {
         } catch (error) {
             console.error(`Failed to load TextGen preset "${name}"`, error);
             toastr.error(t`Failed to load preset.`);
-            return;
+            return false;
         }
         if (selectionToken !== textGenPresetSelectionToken) {
-            return;
+            return false;
         }
     }
 
     if (!preset) {
-        return;
+        return false;
     }
 
     textgenerationwebui_settings.preset = name;
@@ -449,6 +451,7 @@ async function selectPreset(name) {
     BIAS_CACHE.delete(BIAS_KEY);
     displayLogitBias(preset.logit_bias, BIAS_KEY);
     saveSettingsDebounced();
+    return true;
 }
 
 export function formatTextGenURL(value) {
@@ -1012,10 +1015,14 @@ export function initTextGenSettings() {
         saveSettingsDebounced();
     });
 
-    $('#settings_preset_textgenerationwebui').on('change', async function () {
+    $('#settings_preset_textgenerationwebui').on('change', function () {
         const presetName = $(this).val();
-        await selectPreset(presetName);
-        await eventSource.emit(event_types.PRESET_CHANGED, { apiId: 'textgenerationwebui', name: presetName });
+        return trackPresetApplication('textgenerationwebui', (async () => {
+            const applied = await selectPreset(presetName);
+            if (applied) {
+                await eventSource.emit(event_types.PRESET_CHANGED, { apiId: 'textgenerationwebui', name: presetName });
+            }
+        })());
     });
 
     $('#samplerResetButton').off('click').on('click', function () {

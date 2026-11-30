@@ -81,7 +81,7 @@ function getDefaultOptions() {
         closeClass: 'toast-close-button',
         newestOnTop: true,
         preventDuplicates: false,
-        progressBar: false,
+        progressBar: true,
         progressClass: 'toast-progress',
         rtl: false,
         onclick: undefined,
@@ -570,6 +570,9 @@ export function createToastEngine() {
         entry.maxHideTime = total;
         entry.hideTimer = setTimeout(() => {
             entry.remainingTimeMs = 0;
+            if (entry.progressEl) {
+                entry.progressEl.style.width = '0%';
+            }
             hideEntry(entry, { forced: false });
         }, ms);
 
@@ -1197,16 +1200,22 @@ export function createToastEngine() {
             }
             entry.el.classList.remove('luker-toast-dragging');
             entry.el.style.zIndex = String(FLOATING_BASE_Z_INDEX + entry.zOrder);
-            entry.suppressNextClick = true;
-            entry.suppressClickUntil = Date.now() + 400;
+            if (!cancelled) {
+                entry.suppressNextClick = true;
+                entry.suppressClickUntil = Date.now() + 400;
+            }
 
-            if (!cancelled && !entry.exiting && !entry.policy.isPersistent) {
+            if (!entry.finalized && !entry.exiting && !entry.policy.isPersistent && entry.state === 'detached') {
                 if (!entry.hovered) {
-                    const resumeMs = entry.policy.effectiveExtendedTimeOut > 0
-                        ? entry.policy.effectiveExtendedTimeOut
-                        : (entry.remainingTimeMs > 0 ? entry.remainingTimeMs : entry.policy.rawTimeOut);
-                    if (resumeMs > 0) {
-                        startEntryTimer(entry, resumeMs);
+                    if (isHeldByCallerInputFocus(entry)) {
+                        entry.deferredAutoHide = true;
+                    } else {
+                        const resumeMs = entry.policy.effectiveExtendedTimeOut > 0
+                            ? entry.policy.effectiveExtendedTimeOut
+                            : (entry.remainingTimeMs > 0 ? entry.remainingTimeMs : entry.policy.rawTimeOut);
+                        if (resumeMs > 0) {
+                            startEntryTimer(entry, resumeMs);
+                        }
                     }
                 }
             }
@@ -1629,6 +1638,7 @@ export function createToastEngine() {
         if (options.progressBar && !policy.isPersistent) {
             progressEl = document.createElement('div');
             progressEl.className = options.progressClass || 'toast-progress';
+            progressEl.style.width = '100%';
             surfaceEl.appendChild(progressEl);
         }
 

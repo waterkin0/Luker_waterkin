@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import _ from 'lodash';
-import { ConflictError, NotFoundError } from '../errors.js';
+import { ConflictError, NotFoundError, UnreadableResourceError } from '../errors.js';
 import { assertWritable } from '../read-only-mode.js';
 import { checkChatRows, writeVerifiedChatRows } from '../migration/chat-rows.js';
 import { recordsEqual } from '../migration/equality.js';
@@ -25,21 +25,27 @@ export class ChatRepo {
         return this._engine.withTransaction(handle, tx => tx.hasChatResource(key));
     }
 
+    async hasRowChat(handle, charDir, name, options) {
+        const key = this._key(handle, charDir, name, options);
+        return this._engine.withTransaction(handle, async tx => Boolean(await tx.getRowChat?.(key)));
+    }
+
     async save(handle, charDir, name, header, messages, expectedIntegrity, { isGroup = false, groupId } = {}) {
         assertWritable();
         const key = this._key(handle, charDir, name, { isGroup, groupId });
         const newIntegrity = randomUUID();
         const now = this._now();
         return this._engine.withTransaction(handle, async (tx) => {
-            const existing = await (tx.getChatVersion ? tx.getChatVersion(key) : tx.getResource(key));
-            if (expectedIntegrity !== null && expectedIntegrity !== undefined) {
+            let existing;
+            try {
+                existing = await (tx.getChatVersion ? tx.getChatVersion(key) : tx.getResource(key));
+            } catch (err) {
+                if (expectedIntegrity != null || !(err instanceof UnreadableResourceError)) throw err;
+                existing = null;
+            }
+            if (expectedIntegrity != null) {
                 if (!existing) throw new NotFoundError('chat', { handle, charDir, name });
-                if (existing.integrity !== expectedIntegrity) {
-                    throw new ConflictError('integrity_mismatch', {
-                        expected: expectedIntegrity,
-                        actual: existing.integrity,
-                    });
-                }
+                assertIntegrityMatches(existing.integrity, expectedIntegrity);
             }
             await tx.putResource(key, {
                 header,
@@ -182,12 +188,7 @@ export class ChatRepo {
             const existing = await tx.getResource(key);
             if (!existing) throw new NotFoundError('chat', { handle, charDir, name });
             if (expectedIntegrity !== null && expectedIntegrity !== undefined) {
-                if (existing.integrity !== expectedIntegrity) {
-                    throw new ConflictError('integrity_mismatch', {
-                        expected: expectedIntegrity,
-                        actual: existing.integrity,
-                    });
-                }
+                assertIntegrityMatches(existing.integrity, expectedIntegrity);
             }
             const seenGenIds = new Set(
                 existing.body
@@ -245,12 +246,7 @@ export class ChatRepo {
             const existing = await tx.getResource(key);
             if (!existing) throw new NotFoundError('chat', { handle, charDir, name });
             if (expectedIntegrity !== null && expectedIntegrity !== undefined) {
-                if (existing.integrity !== expectedIntegrity) {
-                    throw new ConflictError('integrity_mismatch', {
-                        expected: expectedIntegrity,
-                        actual: existing.integrity,
-                    });
-                }
+                assertIntegrityMatches(existing.integrity, expectedIntegrity);
             }
             const docBefore = { header: existing.header, body: existing.body };
             const rewrittenOps = makeIdempotent(ops, docBefore);
@@ -286,6 +282,19 @@ export class ChatRepo {
             const existing = tx.getChatVersion ? tx.getChatVersion(key) : await tx.getResource(key);
             if (!existing) throw new NotFoundError('chat', { handle, charDir, name });
             await tx.putChatState(key, namespace, doc);
+        });
+    }
+
+    async patchState(handle, charDir, name, namespace, patchFn, { isGroup = false, groupId } = {}) {
+        assertWritable();
+        const key = this._key(handle, charDir, name, { isGroup, groupId });
+        return this._engine.withTransaction(handle, async (tx) => {
+            const existing = await tx.getChatState(key, namespace);
+            const existed = existing !== null && existing !== undefined;
+            const seed = (_.isObjectLike(existing) && !Array.isArray(existing)) ? existing : {};
+            const { state, ...meta } = await patchFn(seed);
+            await tx.putChatState(key, namespace, state);
+            return { state, created: !existed, meta };
         });
     }
 
@@ -488,12 +497,7 @@ export class ChatRepo {
             const existing = rowChat ?? await tx.getResource(key);
             if (!existing) throw new NotFoundError('chat', { handle, charDir, name });
             if (expectedIntegrity !== null && expectedIntegrity !== undefined) {
-                if (existing.integrity !== expectedIntegrity) {
-                    throw new ConflictError('integrity_mismatch', {
-                        expected: expectedIntegrity,
-                        actual: existing.integrity,
-                    });
-                }
+                assertIntegrityMatches(existing.integrity, expectedIntegrity);
             }
             const header = existing.header ?? {};
             const merged = {
@@ -574,8 +578,15 @@ export class ChatRepo {
 }
 
 function assertIntegrity(chat, expected) {
-    if (expected != null && chat.integrity !== expected) {
-        throw new ConflictError('integrity_mismatch', { expected, actual: chat.integrity });
+    if (expected != null) assertIntegrityMatches(chat.integrity, expected);
+}
+
+function assertIntegrityMatches(actualIntegrity, expectedIntegrity) {
+    if (!actualIntegrity || actualIntegrity !== expectedIntegrity) {
+        throw new ConflictError('integrity_mismatch', {
+            expected: expectedIntegrity,
+            actual: actualIntegrity,
+        });
     }
 }
 
