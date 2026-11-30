@@ -158,6 +158,36 @@ describe.each(ENDPOINT_HARNESSES)('chat incremental backup on $name', ({ mode })
         expect((await listBackupFiles(harness, 'alice')).length).toBeGreaterThan(0);
     });
 
+    test('REGRESSION: group /save triggers chat backup', async () => {
+        const gid = 'gsave';
+        const res = await request(harness.server)
+            .post('/api/chats/group/save')
+            .send({
+                id: gid,
+                chat: [HEADER, ...MESSAGES],
+            });
+        expect(res.status).toBe(200);
+        expect((await listBackupFiles(harness, 'gsave')).length).toBeGreaterThan(0);
+    });
+
+    test.each([false, true])('metadata replacement backup retains merged fields (isGroup: %s)', async isGroup => {
+        const name = 'metadata-backup';
+        const header = { ...HEADER, chat_metadata: { existing: 'keep' } };
+        const charDir = isGroup ? '' : 'Alice';
+        await getChatRepo().save(harness.handle, charDir, name, header, MESSAGES, null, { isGroup, groupId: isGroup ? name : undefined });
+        const target = isGroup ? { id: name } : { avatar_url: 'Alice.png', file_name: name };
+        const response = await request(harness.server)
+            .post(isGroup ? '/api/chats/group/meta' : '/api/chats/meta')
+            .send({ ...target, chat_metadata: { added: true } })
+            .expect(200);
+
+        const [backup] = await listBackupFiles(harness, isGroup ? name.replaceAll('-', '_') : 'alice');
+        expect(backup).toBeDefined();
+        const [storedHeader, ...messages] = fs.readFileSync(path.join(harness.dirs.backups, backup), 'utf8').split('\n').map(line => JSON.parse(line));
+        expect(storedHeader.chat_metadata).toMatchObject({ existing: 'keep', added: true, integrity: response.body.integrity });
+        expect(messages).toEqual(MESSAGES);
+    });
+
     test('REGRESSION: group /append triggers chat backup', async () => {
         const gid = 'gappend';
         await getChatRepo().save(harness.handle, '', gid, HEADER, MESSAGES, null,

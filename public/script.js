@@ -375,6 +375,7 @@ import { clearItemizedPrompts, deleteItemizedPromptForMessage, deleteItemizedPro
 import { getSystemMessageByType, initSystemMessages, SAFETY_CHAT, sendSystemMessage, system_message_types, system_messages } from './scripts/system-messages.js';
 import { initAnnouncements, whenCriticalAnnouncementsDone } from './scripts/announcements.js';
 import { initWhatsNew } from './scripts/whats-new.js';
+import { formatCompactVersion, formatLukerDisplayVersion } from './scripts/util/version-display.js';
 import { event_types, eventSource } from './scripts/events.js';
 import {
     settleChatChanged,
@@ -1029,7 +1030,7 @@ export const system_avatar = 'img/logo.png';
 export const comment_avatar = 'img/quill.png';
 export const default_user_avatar = 'img/user-default.png';
 export let CLIENT_VERSION = 'Luker:UNKNOWN:Cohee#1207'; // For Horde header
-export let EXTENSIONS_CLIENT_VERSION = 'Luker:1.19.0:Cohee#1207';
+export let EXTENSIONS_CLIENT_VERSION = 'Luker:1.19.1:Cohee#1207';
 let optionsPopper = Popper.createPopper(document.getElementById('options_button'), document.getElementById('options'), {
     placement: 'top-start',
 });
@@ -1490,14 +1491,13 @@ async function getClientVersion() {
         CLIENT_VERSION = data.agent;
         EXTENSIONS_CLIENT_VERSION = data.compatAgent || data.agent || EXTENSIONS_CLIENT_VERSION;
         const lukerVersion = data.lukerVersion || data.pkgVersion;
-        displayVersion = `Luker ${lukerVersion}`;
+        displayVersion = formatLukerDisplayVersion(lukerVersion, {
+            gitBranch: data.gitBranch,
+            gitRevision: data.gitRevision,
+        });
         currentVersion = lukerVersion;
 
-        if (data.gitRevision && data.gitBranch) {
-            displayVersion += ` '${data.gitBranch}' (${data.gitRevision})`;
-        }
-
-        const stCompatVersion = data.stCompatVersion || '1.19.0';
+        const stCompatVersion = data.stCompatVersion || '1.19.1';
         $('#version_display').text(`${displayVersion} · SillyTavern ${stCompatVersion}`);
         $('#version_display_welcome').text(displayVersion);
 
@@ -1668,10 +1668,10 @@ async function showUpdateProgressPopup(title, runner) {
     }
 }
 
-function getGitUpdateStatusLabel(status) {
+function getGitUpdateStatusLabel(status, { isNpmPackage = false } = {}) {
     switch (status) {
         case 'running':
-            return t`Updating repository...`;
+            return isNpmPackage ? t`Updating npm package...` : t`Updating repository...`;
         case 'succeeded':
             return t`Update completed.`;
         case 'failed':
@@ -1681,12 +1681,19 @@ function getGitUpdateStatusLabel(status) {
     }
 }
 
-async function runServerGitUpdateFlow() {
+async function runServerGitUpdateFlow(versionData = null) {
     let finalState = null;
+    const isNpmPackage = versionData?.isNpmPackage === true;
     await showUpdateProgressPopup(t`Luker Update`, async ({ pushLog, setStatus }) => {
         setStatus(t`Submitting update request...`);
         try {
-            const startResult = await callLukerUpdateApi('start', {});
+            const payload = {
+                includePrerelease: power_user.luker_check_beta_updates !== false,
+            };
+            if (typeof versionData?.tagName === 'string' && versionData.tagName.trim()) {
+                payload.targetVersion = versionData.tagName.trim();
+            }
+            const startResult = await callLukerUpdateApi('start', payload);
             if (startResult?.started) {
                 pushLog(t`Update task started.`);
             }
@@ -1707,7 +1714,7 @@ async function runServerGitUpdateFlow() {
             }
 
             finalState = gitState;
-            setStatus(getGitUpdateStatusLabel(String(gitState.status || 'idle')));
+            setStatus(getGitUpdateStatusLabel(String(gitState.status || 'idle'), { isNpmPackage }));
 
             const logs = Array.isArray(gitState.logs) ? gitState.logs : [];
             for (const entry of logs) {
@@ -1867,17 +1874,23 @@ async function showLukerUpdatePrompt(versionData) {
     try {
         const branch = String(versionData.gitBranch || '').trim();
         const revision = String(versionData.gitRevision || '').trim();
+        const isNpmPackage = versionData.isNpmPackage === true;
         const environmentText = hasDesktopUpdateBridge()
             ? t`This instance is running inside the desktop app.`
             : hasAndroidUpdateBridge()
                 ? t`This instance is running inside the Android app.`
                 : hasHarmonyUpdateBridge()
                     ? t`This instance is running inside the HarmonyOS app.`
-                    : t`This instance is running in Node.js server mode.`;
+                    : isNpmPackage
+                        ? t`This instance is running from an npm package.`
+                        : t`This instance is running in Node.js server mode.`;
         const usesNativeUpdateBridge = hasDesktopUpdateBridge()
             || hasAndroidUpdateBridge()
             || hasHarmonyUpdateBridge();
-        const branchText = branch ? `${branch}${revision ? ` @ ${revision}` : ''}` : t`unknown branch`;
+        const npmSourceText = `${versionData.packageName || '@funnycups/luker'}@${formatCompactVersion(versionData.lukerVersion || '')}${versionData.tagName ? ` → ${versionData.tagName}` : ''}`;
+        const branchText = isNpmPackage
+            ? npmSourceText
+            : (branch ? `${branch}${revision ? ` @ ${revision}` : ''}` : t`unknown branch`);
         const promptBody = `
             <div class="justifyLeft">
                 <div>${t`A Luker update is available.`}</div>
@@ -1905,7 +1918,7 @@ async function showLukerUpdatePrompt(versionData) {
         } else if (hasHarmonyUpdateBridge()) {
             await runHarmonyReleasePageFlow(versionData);
         } else {
-            await runServerGitUpdateFlow();
+            await runServerGitUpdateFlow(versionData);
         }
     } catch (error) {
         console.error('Luker update flow failed:', error);
@@ -7280,6 +7293,9 @@ class StreamingProcessor {
     onErrorStreaming() {
         this.abortController.abort();
         this.isStopped = true;
+        if (streamingProcessor === this) {
+            streamingProcessor = null;
+        }
 
         if (this.isStaleEpoch()) {
             return;
@@ -9653,176 +9669,174 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
                     streamingProcessor = null;
                 }
             };
-            if (isContinue) {
-                // Save reply does add cycle text to the prompt, so it's not needed here
-                streamProcessor.firstMessageText = '';
-            }
+            try {
+                if (isContinue) {
+                    // Save reply does add cycle text to the prompt, so it's not needed here
+                    streamProcessor.firstMessageText = '';
+                }
 
-            streamProcessor.generator = await sendStreamingRequest(type, generate_data, { jsonSchema });
-            if (isStaleEpoch() || streamProcessor.isStaleEpoch()) {
-                clearStreamingProcessorIfOwned();
-                return Object.defineProperties(new String(''), {
-                    'messageChunk': { value: '' },
-                    'fromStream': { value: true },
-                });
-            }
-
-            hideSwipeButtons();
-            let getMessage = await streamProcessor.generate();
-            if (isStaleEpoch() || streamProcessor.isStaleEpoch()) {
-                clearStreamingProcessorIfOwned();
-                return Object.defineProperties(new String(''), {
-                    'messageChunk': { value: '' },
-                    'fromStream': { value: true },
-                });
-            }
-            let messageChunk = cleanUpMessage({
-                getMessage: getMessage,
-                isImpersonate: isImpersonate,
-                isContinue: isContinue,
-                displayIncompleteSentences: false,
-            });
-
-            if (isContinue) {
-                getMessage = continue_mag + getMessage;
-            }
-
-            const isStreamFinished = !streamProcessor.isStopped && streamProcessor.isFinished;
-            const isStreamWithToolCalls = Array.isArray(streamProcessor.toolCalls) && streamProcessor.toolCalls.length;
-            if (canPerformToolCalls && isStreamFinished && isStreamWithToolCalls) {
-                const lastMessage = chat[chat.length - 1];
-                const hasToolCalls = ToolManager.hasToolCalls(streamProcessor.toolCalls);
-                const onlyHadPreview = shouldSkipIntermediaryFinalizeForToolPreview({
-                    showingToolCallPreview: streamProcessor.showingToolCallPreview,
-                    result: streamProcessor.result,
-                });
-                const shouldDeleteMessage = type !== 'swipe'
-                    && (['', '...'].includes(lastMessage?.mes) || onlyHadPreview)
-                    && !lastMessage?.extra?.reasoning
-                    && (['', '...'].includes(streamProcessor.result) || onlyHadPreview);
-                hasToolCalls && shouldDeleteMessage && await deleteLastMessage();
+                streamProcessor.generator = await sendStreamingRequest(type, generate_data, { jsonSchema });
                 if (isStaleEpoch() || streamProcessor.isStaleEpoch()) {
-                    clearStreamingProcessorIfOwned();
                     return Object.defineProperties(new String(''), {
                         'messageChunk': { value: '' },
                         'fromStream': { value: true },
                     });
                 }
-                if (hasToolCalls && !shouldDeleteMessage && !onlyHadPreview) {
-                    await streamProcessor.finalizeIntermediaryMessage(streamProcessor.messageId, getMessage, { unlockUI: false });
-                    if (isStaleEpoch() || streamProcessor.isStaleEpoch()) {
-                        clearStreamingProcessorIfOwned();
-                        return Object.defineProperties(new String(''), {
-                            'messageChunk': { value: '' },
-                            'fromStream': { value: true },
-                        });
-                    }
-                }
-                const invocationResult = await ToolManager.invokeFunctionTools(streamProcessor.toolCalls, {
-                    reasoningText: streamProcessor.reasoningHandler.reasoning,
-                });
+
+                hideSwipeButtons();
+                let getMessage = await streamProcessor.generate();
                 if (isStaleEpoch() || streamProcessor.isStaleEpoch()) {
-                    clearStreamingProcessorIfOwned();
                     return Object.defineProperties(new String(''), {
                         'messageChunk': { value: '' },
                         'fromStream': { value: true },
                     });
                 }
-                const shouldStopGeneration = (!invocationResult.invocations.length && shouldDeleteMessage) || invocationResult.stealthCalls.length;
-                if (hasToolCalls) {
-                    if (shouldStopGeneration) {
-                        if (Array.isArray(invocationResult.errors) && invocationResult.errors.length) {
-                            ToolManager.showToolCallError(invocationResult.errors);
-                        }
-                        unblockThisGeneration(type);
-                        clearStreamingProcessorIfOwned();
-                        return;
-                    }
+                let messageChunk = cleanUpMessage({
+                    getMessage: getMessage,
+                    isImpersonate: isImpersonate,
+                    isContinue: isContinue,
+                    displayIncompleteSentences: false,
+                });
 
-                    clearStreamingProcessorIfOwned();
-                    depth = depth + 1;
-                    await ToolManager.saveFunctionToolInvocations(invocationResult.invocations);
-                    if (isStaleEpoch() || streamProcessor.isStaleEpoch()) {
-                        return Object.defineProperties(new String(''), {
-                            'messageChunk': { value: '' },
-                            'fromStream': { value: true },
-                        });
-                    }
-                    return Generate('normal', { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage, quietName, depth }, dryRun);
+                if (isContinue) {
+                    getMessage = continue_mag + getMessage;
                 }
-            }
 
-            if (isStreamFinished) {
-                const streamFinishReason = streamProcessor.finishReason ?? null;
-                const willContinuePausedTurn = !isImpersonate
-                    && streamFinishReason === 'pause_turn'
-                    && depth < ToolManager.RECURSE_LIMIT
-                    && Array.isArray(streamProcessor.nativeContentBlocks)
-                    && streamProcessor.nativeContentBlocks.length > 0;
-                const willAutoContinue = willContinuePausedTurn || (!streamProcessor.showingToolCallPreview && shouldAutoContinueOnTruncated(streamFinishReason, isImpersonate));
-                if (willAutoContinue) {
-                    // Middle round of an auto-continue-on-truncated chain.
-                    // Finalize DOM / chat[i].mes state locally but do NOT
-                    // emit MESSAGE_RECEIVED / CHARACTER_MESSAGE_RENDERED,
-                    // do NOT persist to disk, do NOT release the send lock,
-                    // do NOT play the completion sound. Then recursively
-                    // invoke Generate('continue') so the next round appends
-                    // to the same chat[i] via the existing continue path.
-                    // Downstream extensions see one MESSAGE_RECEIVED for the
-                    // merged final reply after the chain terminates.
-                    await streamProcessor.onFinishStreaming(streamProcessor.messageId, getMessage, { suppress: true });
-                    clearStreamingProcessorIfOwned();
+                const isStreamFinished = !streamProcessor.isStopped && streamProcessor.isFinished;
+                const isStreamWithToolCalls = Array.isArray(streamProcessor.toolCalls) && streamProcessor.toolCalls.length;
+                if (canPerformToolCalls && isStreamFinished && isStreamWithToolCalls) {
+                    const lastMessage = chat[chat.length - 1];
+                    const hasToolCalls = ToolManager.hasToolCalls(streamProcessor.toolCalls);
+                    const onlyHadPreview = shouldSkipIntermediaryFinalizeForToolPreview({
+                        showingToolCallPreview: streamProcessor.showingToolCallPreview,
+                        result: streamProcessor.result,
+                    });
+                    const shouldDeleteMessage = type !== 'swipe'
+                        && (['', '...'].includes(lastMessage?.mes) || onlyHadPreview)
+                        && !lastMessage?.extra?.reasoning
+                        && (['', '...'].includes(streamProcessor.result) || onlyHadPreview);
+                    hasToolCalls && shouldDeleteMessage && await deleteLastMessage();
                     if (isStaleEpoch() || streamProcessor.isStaleEpoch()) {
                         return Object.defineProperties(new String(''), {
                             'messageChunk': { value: '' },
                             'fromStream': { value: true },
                         });
                     }
-                    // Re-check abort AFTER the suppress-finalize (which is
-                    // async and can await through several ticks: reasoning
-                    // finish, token count, DOM sync) and BEFORE the recursive
-                    // Generate() call. If the user clicked stop during that
-                    // window, entering Generate() would deactivateSendButtons
-                    // → showStopButton and flash the stop button on-screen
-                    // before the recursive Generate's own abort check kicks
-                    // in. Bail here to keep the stop click visually clean.
-                    if (abortController?.signal?.aborted) {
-                        console.debug('[auto-continue-on-truncated] aborted between middle-round finalize and recursive Generate; honoring stop');
-                        // Emit the events the suppressed path skipped so
-                        // extensions see the interrupted reply as a completed
-                        // message (matching the streaming-abort semantics of
-                        // the plain path where a stop mid-stream still fires
-                        // MESSAGE_RECEIVED for the partial).
-                        await eventSource.emit(event_types.MESSAGE_RECEIVED, chat.length - 1, type);
+                    if (hasToolCalls && !shouldDeleteMessage && !onlyHadPreview) {
+                        await streamProcessor.finalizeIntermediaryMessage(streamProcessor.messageId, getMessage, { unlockUI: false });
                         if (isStaleEpoch() || streamProcessor.isStaleEpoch()) {
                             return Object.defineProperties(new String(''), {
                                 'messageChunk': { value: '' },
                                 'fromStream': { value: true },
                             });
                         }
-                        await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, chat.length - 1, type);
-                        return Object.defineProperties(new String(getMessage), {
-                            'messageChunk': { value: messageChunk },
+                    }
+                    const invocationResult = await ToolManager.invokeFunctionTools(streamProcessor.toolCalls, {
+                        reasoningText: streamProcessor.reasoningHandler.reasoning,
+                    });
+                    if (isStaleEpoch() || streamProcessor.isStaleEpoch()) {
+                        return Object.defineProperties(new String(''), {
+                            'messageChunk': { value: '' },
                             'fromStream': { value: true },
                         });
                     }
-                    return Generate('continue', { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage, quietName, depth: depth + 1 }, dryRun);
+                    const shouldStopGeneration = (!invocationResult.invocations.length && shouldDeleteMessage) || invocationResult.stealthCalls.length;
+                    if (hasToolCalls) {
+                        if (shouldStopGeneration) {
+                            if (Array.isArray(invocationResult.errors) && invocationResult.errors.length) {
+                                ToolManager.showToolCallError(invocationResult.errors);
+                            }
+                            unblockThisGeneration(type);
+                            return;
+                        }
+
+                        clearStreamingProcessorIfOwned();
+                        depth = depth + 1;
+                        await ToolManager.saveFunctionToolInvocations(invocationResult.invocations);
+                        if (isStaleEpoch() || streamProcessor.isStaleEpoch()) {
+                            return Object.defineProperties(new String(''), {
+                                'messageChunk': { value: '' },
+                                'fromStream': { value: true },
+                            });
+                        }
+                        return Generate('normal', { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage, quietName, depth }, dryRun);
+                    }
                 }
-                await streamProcessor.onFinishStreaming(streamProcessor.messageId, getMessage);
-                clearStreamingProcessorIfOwned();
-                if (isStaleEpoch() || streamProcessor.isStaleEpoch()) {
-                    return Object.defineProperties(new String(''), {
-                        'messageChunk': { value: '' },
+
+                if (isStreamFinished) {
+                    const streamFinishReason = streamProcessor.finishReason ?? null;
+                    const willContinuePausedTurn = !isImpersonate
+                        && streamFinishReason === 'pause_turn'
+                        && depth < ToolManager.RECURSE_LIMIT
+                        && Array.isArray(streamProcessor.nativeContentBlocks)
+                        && streamProcessor.nativeContentBlocks.length > 0;
+                    const willAutoContinue = willContinuePausedTurn || (!streamProcessor.showingToolCallPreview && shouldAutoContinueOnTruncated(streamFinishReason, isImpersonate));
+                    if (willAutoContinue) {
+                        // Middle round of an auto-continue-on-truncated chain.
+                        // Finalize DOM / chat[i].mes state locally but do NOT
+                        // emit MESSAGE_RECEIVED / CHARACTER_MESSAGE_RENDERED,
+                        // do NOT persist to disk, do NOT release the send lock,
+                        // do NOT play the completion sound. Then recursively
+                        // invoke Generate('continue') so the next round appends
+                        // to the same chat[i] via the existing continue path.
+                        // Downstream extensions see one MESSAGE_RECEIVED for the
+                        // merged final reply after the chain terminates.
+                        await streamProcessor.onFinishStreaming(streamProcessor.messageId, getMessage, { suppress: true });
+                        clearStreamingProcessorIfOwned();
+                        if (isStaleEpoch() || streamProcessor.isStaleEpoch()) {
+                            return Object.defineProperties(new String(''), {
+                                'messageChunk': { value: '' },
+                                'fromStream': { value: true },
+                            });
+                        }
+                        // Re-check abort AFTER the suppress-finalize (which is
+                        // async and can await through several ticks: reasoning
+                        // finish, token count, DOM sync) and BEFORE the recursive
+                        // Generate() call. If the user clicked stop during that
+                        // window, entering Generate() would deactivateSendButtons
+                        // → showStopButton and flash the stop button on-screen
+                        // before the recursive Generate's own abort check kicks
+                        // in. Bail here to keep the stop click visually clean.
+                        if (abortController?.signal?.aborted) {
+                            console.debug('[auto-continue-on-truncated] aborted between middle-round finalize and recursive Generate; honoring stop');
+                            // Emit the events the suppressed path skipped so
+                            // extensions see the interrupted reply as a completed
+                            // message (matching the streaming-abort semantics of
+                            // the plain path where a stop mid-stream still fires
+                            // MESSAGE_RECEIVED for the partial).
+                            await eventSource.emit(event_types.MESSAGE_RECEIVED, chat.length - 1, type);
+                            if (isStaleEpoch() || streamProcessor.isStaleEpoch()) {
+                                return Object.defineProperties(new String(''), {
+                                    'messageChunk': { value: '' },
+                                    'fromStream': { value: true },
+                                });
+                            }
+                            await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, chat.length - 1, type);
+                            return Object.defineProperties(new String(getMessage), {
+                                'messageChunk': { value: messageChunk },
+                                'fromStream': { value: true },
+                            });
+                        }
+                        return Generate('continue', { automatic_trigger, force_name2, quiet_prompt, quietToLoud, skipWIAN, force_chid, signal, quietImage, quietName, depth: depth + 1 }, dryRun);
+                    }
+                    await streamProcessor.onFinishStreaming(streamProcessor.messageId, getMessage);
+                    clearStreamingProcessorIfOwned();
+                    if (isStaleEpoch() || streamProcessor.isStaleEpoch()) {
+                        return Object.defineProperties(new String(''), {
+                            'messageChunk': { value: '' },
+                            'fromStream': { value: true },
+                        });
+                    }
+                    if (!streamProcessor.showingToolCallPreview) {
+                        triggerAutoContinue(messageChunk, isImpersonate);
+                    }
+                    return Object.defineProperties(new String(getMessage), {
+                        'messageChunk': { value: messageChunk },
                         'fromStream': { value: true },
                     });
                 }
-                if (!streamProcessor.showingToolCallPreview) {
-                    triggerAutoContinue(messageChunk, isImpersonate);
-                }
-                return Object.defineProperties(new String(getMessage), {
-                    'messageChunk': { value: messageChunk },
-                    'fromStream': { value: true },
-                });
+            } finally {
+                clearStreamingProcessorIfOwned();
             }
         } else {
             return await sendGenerationRequest(type, generate_data, { jsonSchema }, generationAbortController.signal);

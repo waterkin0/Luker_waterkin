@@ -1,6 +1,7 @@
 .chatBackupsList {
     display: flex;
     flex-direction: column;
+    flex-shrink: 0;
     gap: 5px;
     transition: height var(--animation-duration) ease;
     max-height: min(25dvh, 250px);
@@ -51,4 +52,17 @@
 
 .chatBackupsListItemActions .right_menu_button {
     font-size: var(--mainFontSize);
+}
+
+.chatBackupsListEmpty,
+.chatBackupsListError {
+    text-align: center;
+    padding: 8px 10px;
+    font-size: smaller;
+    opacity: 0.75;
+}
+
+.chatBackupsListError {
+    opacity: 1;
+    color: color-mix(in srgb, #e55353 80%, var(--SmartThemeBodyColor));
 }
