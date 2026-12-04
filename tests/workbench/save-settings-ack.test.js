@@ -2,7 +2,7 @@
 
 import { describe, test, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import { compare, applyPatch } from '../../public/scripts/util/fast-json-patch.js';
-import { createSettingsSaveCoordinator } from '../../public/scripts/lib/settings-save-coordinator.js';
+import { createSettingsSaveCoordinator, createSettingsSnapshotStore } from '../../public/scripts/lib/settings-save-coordinator.js';
 import { saveSettingsChecked } from '../../public/scripts/workbench/model/patch.js';
 
 describe('settings-save-coordinator saveSettings onSaved ack chain', () => {
@@ -479,5 +479,89 @@ describe('settings-save-coordinator patch authority, deferrals, and refusal cont
         second.payload.extension_settings.counter = -1;
         expect(snapshot.extension_settings.counter).toBe(1);
         expect(persisted.extension_settings.counter).toBe(1);
+    });
+
+    test('passes full /api/settings/save requests through compressRequest before calling fetch', async () => {
+        const compressedBytes = new Uint8Array([31, 139, 8, 0]);
+        const compressRequest = jest.fn(async (req) => ({
+            ...req,
+            headers: { ...(req.headers || {}), 'Content-Encoding': 'gzip' },
+            body: compressedBytes,
+        }));
+        const fetchCalls = [];
+        globalThis.fetch = jest.fn(async (url, init) => {
+            fetchCalls.push({ url, init });
+            return { ok: true, status: 200, statusText: 'OK' };
+        });
+
+        const h = createStatefulHarness({ compressRequest });
+        const outcome = await h.coord.saveSettings(0, { directSave: true });
+
+        expect(outcome.ok).toBe(true);
+        expect(compressRequest).toHaveBeenCalledTimes(1);
+        expect(compressRequest.mock.calls[0][0]).toMatchObject({
+            method: 'POST',
+            cache: 'no-cache',
+        });
+        expect(typeof compressRequest.mock.calls[0][0].body).toBe('string');
+        expect(fetchCalls).toHaveLength(1);
+        expect(fetchCalls[0].url).toBe('/api/settings/save');
+        expect(fetchCalls[0].init.headers['Content-Encoding']).toBe('gzip');
+        expect(fetchCalls[0].init.body).toBe(compressedBytes);
+    });
+});
+
+describe('createSettingsSnapshotStore', () => {
+    afterEach(() => {
+        jest.restoreAllMocks();
+    });
+
+    test('retains serialized baseline when worker is not created yet so first worker diff skips JSON.stringify', () => {
+        const store = createSettingsSnapshotStore();
+        const baseline = { power_user: { message_complete_notification: false }, large: 'x'.repeat(2000) };
+        const rawSerialized = JSON.stringify(baseline);
+
+        store.remember(baseline, { serialized: rawSerialized, syncWorker: true, worker: null });
+
+        // Snapshot is isolated from caller mutations.
+        baseline.power_user.message_complete_notification = true;
+        expect(store.get().power_user.message_complete_notification).toBe(false);
+
+        const stringifySpy = jest.spyOn(JSON, 'stringify');
+        const firstSeed = store.getWorkerSeedPayload(store.get());
+        expect(firstSeed).toEqual({ previousSerialized: rawSerialized });
+        expect(stringifySpy).not.toHaveBeenCalled();
+
+        // Once seeded into the worker, cached string is released and subsequent diffs omit previousSerialized.
+        store.markWorkerSeeded();
+        expect(store.getWorkerSeedPayload(store.get())).toEqual({});
+
+        // After worker crash/reset, falls back to serializing current snapshot (not stale boot string).
+        store.markWorkerReset();
+        const reSeed = store.getWorkerSeedPayload({ power_user: { message_complete_notification: true } });
+        expect(reSeed).toEqual({ previousSerialized: JSON.stringify({ power_user: { message_complete_notification: true } }) });
+    });
+
+    test('syncs immediately to existing worker, drops cached serialized on syncWorker=false, and clears on null', () => {
+        const posted = [];
+        const worker = { postMessage: (msg) => posted.push(msg) };
+        const store = createSettingsSnapshotStore();
+
+        const first = { a: 1 };
+        store.remember(first, { serialized: JSON.stringify(first), syncWorker: true, takeOwnership: true, worker });
+        expect(store.get()).toBe(first);
+        expect(posted).toEqual([{ action: 'setSnapshot', snapshotKey: 'settings', serialized: '{"a":1}' }]);
+        expect(store.getWorkerSeedPayload(first)).toEqual({});
+
+        // Worker-committed incremental save clears any stale cached string and keeps worker seeded.
+        const second = { a: 2 };
+        store.remember(second, { serialized: '{"a":2}', syncWorker: false, takeOwnership: true, worker });
+        expect(store.get()).toBe(second);
+        expect(store.getWorkerSeedPayload(second)).toEqual({});
+
+        // Invalidating snapshot clears worker state too.
+        store.remember(null, { syncWorker: true, worker });
+        expect(store.get()).toBeNull();
+        expect(posted.at(-1)).toEqual({ action: 'setSnapshot', snapshotKey: 'settings', state: null });
     });
 });

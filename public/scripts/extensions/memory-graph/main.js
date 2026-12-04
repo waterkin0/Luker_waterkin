@@ -23,6 +23,7 @@ import './api.js';
 // isn't loaded — memory-graph stays independently functional.
 import { registerMemoryGraphOrchestrationTools } from './orchestrator-tools.js';
 import { i18n, i18nFormat } from './i18n.js';
+import { resolveMgPresetRef } from './preset-ref.js';
 import {
     DEFAULT_PER_TYPE_INSTRUCTIONS,
     computeActiveExtractionTypes,
@@ -87,10 +88,13 @@ import { computeDepthsFromEnd } from '../../lib/chat-regex.js';
 import { cookPluginFloorText } from '../../lib/plugin-floors.js';
 import { markPluginFloorMessage } from '../../lib/plugin-prompt-regex.js';
 import {
-    appendStandardToolRoundMessages,
+    buildAssistantTurnMessage,
+    executeToolTurn,
     normalizeToolCallRetryMax,
-    requestToolCallsWithRetry,
+    requestToolTurn,
+    validateToolCall,
 } from '../../lib/iter-tool-calling.js';
+import { buildToolSchemaMap } from '../../lib/tool-call-validation.js';
 import { getConnectionProfileNames, getOpenAIPresetNames } from '../../lens-shared/preset-selectors.js';
 import { runRagRecall, hasRecallableNodes } from './retriever.js';
 import {
@@ -164,7 +168,7 @@ const UI_BLOCK_ID = 'memory_graph_settings';
 const SHARED_LOREBOOK_NAME = '__MEMORY_GRAPH__';
 const RUNTIME_LOREBOOK_COMMENT_PREFIX = 'MEMORY_GRAPH_RUNTIME';
 const PERSISTENT_LOREBOOK_COMMENT_PREFIX = 'MEMORY_GRAPH_PERSISTENT';
-const RECALL_ALLOWED_GENERATION_TYPES = new Set(['normal', 'continue', 'regenerate', 'swipe', 'impersonate']);
+const RECALL_ALLOWED_GENERATION_TYPES = new Set(['normal', 'continue', 'regenerate', 'swipe']);
 const RECALL_REUSE_GENERATION_TYPES = new Set(['continue', 'regenerate', 'swipe']);
 const GENERATION_VISIBLE_HISTORY_REGEX_PROVIDER_ID = `${MODULE_NAME}_generation_visible_history`;
 const GENERATION_VISIBLE_HISTORY_REGEX_SCRIPT_ID = `${MODULE_NAME}_generation_visible_history_runtime_script`;
@@ -2001,24 +2005,37 @@ export function findAffectedAssistantSeqFromMessageIndex(context, messageIndex) 
     // Extractable-walk miss on an assistant-role target: the slot's body was
     // wiped before MESSAGE_SWIPED fired (overswipe REGENERATE clears
     // chat[mesId].mes before animateSwipe emits), so the walk above skips it
-    // and would return null — which applyMutationInvalidationImpl feeds to
-    // shouldPreserveLatestRecallSnapshotForAssistantMutation as fromSeq=null,
-    // killing the recall snapshot and forcing a fresh RAG recall on every
-    // swipe retry. Fall back to role-based counting (!is_user && !is_system),
-    // the same coordinate system buildLastUserAnchorFromMessages uses for
-    // anchorAssistantFloor, so the preserve check compares like with like.
+    // and would return null. Count assistant-role messages up to targetIndex
+    // without skipping `is_system` so `/hide` on earlier turns never drifts
+    // the fallback seq relative to extractable seq.
     const target = source[targetIndex];
     if (target && !target.is_user && !target.is_system) {
         let roleAssistantSeq = 0;
         for (let i = 0; i <= targetIndex && i < source.length; i++) {
             const message = source[i];
-            if (message && !message.is_user && !message.is_system) {
+            if (message && !message.is_user) {
                 roleAssistantSeq += 1;
             }
         }
         return roleAssistantSeq;
     }
     return null;
+}
+
+export function findFirstAffectedAssistantSeqAfterDeletion(context, deletedFromIndex) {
+    const idx = Number(deletedFromIndex);
+    if (!Number.isInteger(idx) || idx < 0) {
+        return null;
+    }
+    const source = Array.isArray(context?.chat) ? context.chat : [];
+    const limit = Math.min(idx, source.length);
+    let priorExtractable = 0;
+    for (let i = 0; i < limit; i += 1) {
+        if (isExtractableAssistantMessage(source[i])) {
+            priorExtractable += 1;
+        }
+    }
+    return priorExtractable + 1;
 }
 
 function getNodeTypeSchemaMap(settings, context = null) {
@@ -2544,7 +2561,7 @@ async function summarizeRollupWithLLM(context, settings, spec, instruction, grou
         ].join('\n'),
         userPrompt,
         apiPresetName: settings.extractApiPresetName || '',
-        promptPresetName: settings.extractPresetName || '',
+        promptPresetName: resolveMgPresetRef(context, settings.extractPresetName),
         functionName: 'luker_rpg_summary',
         functionDescription: 'Return compressed memory summary text for the higher-level rollup node.',
         parameters: {
@@ -2655,7 +2672,19 @@ async function runRecallScoped(recallRunToken, abortSignal, run) {
     }
 }
 
-// Single-function request on the shared runner. The function is forced
+function isNonRetryableMgRequestError(error, abortSignal) {
+    if (isAbortError(error, abortSignal)) {
+        return true;
+    }
+    return Boolean(
+        error?.nonRetryable === true
+        || error?.code === 'capability_conflict'
+        || error?.cause?.nonRetryable === true
+        || error?.cause?.code === 'capability_conflict',
+    );
+}
+
+// Single-function request on the shared turn primitives. The function is forced
 // (tool_choice + requiredFunctionName) unless the caller allows a preamble.
 // Requests count against memory-graph's own RPM window and render macros
 // in the task messages, as memory-graph requests always have.
@@ -2685,24 +2714,86 @@ async function requestMgFunctionCall(context, settings, {
             parameters: parameters && typeof parameters === 'object' ? parameters : { type: 'object', additionalProperties: true },
         },
     }];
-    const calls = await runRecallScoped(recallRunToken, abortSignal, signal => requestToolCallsWithRetry(context, settings, {
-        taskMessages,
-        runtimeWorldInfo,
-        apiPresetName: String(apiPresetName || '').trim(),
-        llmPresetName: String(llmPresetName || '').trim(),
-        tools,
-        allowedNames: [fnName],
-        retriesOverride,
-        toolChoice: allowPreamble ? 'auto' : { type: 'function', function: { name: fnName } },
-        requiredFunctionName: allowPreamble ? '' : fnName,
-        validateArgs,
-        substituteMacros: true,
-        rpmBucket: MODULE_NAME,
-        logLabel: `${MODULE_NAME}:${fnName}`,
-        abortSignal: signal,
-        onRetry: ({ attemptIndex, maxRetries }) => notifyExtractionRetry('request', attemptIndex, maxRetries),
-    }));
-    return calls[0].args;
+    const maxRetries = retriesOverride === null || retriesOverride === undefined
+        ? normalizeToolCallRetryMax(settings?.toolCallRetryMax, 0)
+        : normalizeToolCallRetryMax(retriesOverride, 0);
+    const emptyMsg = `Model response did not contain a '${fnName}' tool call.`;
+
+    return await runRecallScoped(recallRunToken, abortSignal, async (signal) => {
+        const activeMessages = [...taskMessages];
+        const usedToolCallIds = new Set();
+
+        for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+            throwIfRecallRunInvalid(recallRunToken, signal, 'Memory recall aborted.');
+            let turn;
+            try {
+                turn = await requestToolTurn(context, settings, {
+                    taskMessages: activeMessages,
+                    runtimeWorldInfo,
+                    apiPresetName: String(apiPresetName || '').trim(),
+                    llmPresetName: String(llmPresetName || '').trim(),
+                    tools,
+                    retriesOverride: 0,
+                    toolChoice: allowPreamble ? 'auto' : { type: 'function', function: { name: fnName } },
+                    requiredFunctionName: allowPreamble ? '' : fnName,
+                    substituteMacros: true,
+                    reservedToolCallIds: usedToolCallIds,
+                    rpmBucket: MODULE_NAME,
+                    logLabel: `${MODULE_NAME}:${fnName}`,
+                    abortSignal: signal,
+                });
+            } catch (error) {
+                throwIfRecallRunInvalid(recallRunToken, signal, 'Memory recall aborted.');
+                if (isNonRetryableMgRequestError(error, signal) || attempt >= maxRetries) {
+                    throw error;
+                }
+                notifyExtractionRetry('request', attempt, maxRetries);
+                continue;
+            }
+            throwIfRecallRunInvalid(recallRunToken, signal, 'Memory recall aborted.');
+            const calls = Array.isArray(turn?.toolCalls) ? turn.toolCalls : [];
+            if (calls.length === 0) {
+                if (attempt >= maxRetries) {
+                    throw new Error(emptyMsg);
+                }
+                notifyExtractionRetry('request', attempt, maxRetries);
+                continue;
+            }
+
+            let matchedArgs = null;
+            const { assistantMessage, toolMessages, outcomes } = await executeToolTurn(turn, {
+                tools,
+                allowedNames: [fnName],
+                abortSignal: signal,
+                assistantExtra: { substituteMacros: false, applyPluginRegex: false },
+                toolMessageExtra: { substituteMacros: false, applyPluginRegex: false },
+                execute: (call) => {
+                    if (typeof validateArgs === 'function') {
+                        const invalidReason = validateArgs(call.args, call);
+                        if (invalidReason) {
+                            throw new Error(String(invalidReason));
+                        }
+                    }
+                    if (matchedArgs === null) {
+                        matchedArgs = call.args;
+                    }
+                    return { ok: true };
+                },
+            });
+            if (matchedArgs !== null) {
+                return matchedArgs;
+            }
+            if (attempt >= maxRetries) {
+                throw new Error(outcomes.find(o => !o.ok)?.error || emptyMsg);
+            }
+            for (const outcome of outcomes) {
+                if (outcome.id) usedToolCallIds.add(outcome.id);
+            }
+            activeMessages.push(assistantMessage, ...toolMessages);
+            notifyExtractionRetry('invalid', attempt, maxRetries);
+        }
+        throw new Error(emptyMsg);
+    });
 }
 
 async function runFunctionCallTask(context, settings, {
@@ -3736,6 +3827,8 @@ function resolveValidEditableTarget(editableNodes, deletedNodeIds, nodeId, expec
 }
 
 function evaluateExtractionToolRound(calls, {
+    tools = [],
+    allowedNames = null,
     specByToolName,
     editableNodes,
     requiredTypes,
@@ -3745,6 +3838,7 @@ function evaluateExtractionToolRound(calls, {
     deletedNodeIds,
 }) {
     const executedCalls = [];
+    const schemaMap = buildToolSchemaMap(tools);
     let roundInvalidReason = '';
     let roundFailure = null;
     let doneAccepted = false;
@@ -3759,6 +3853,11 @@ function evaluateExtractionToolRound(calls, {
     for (let idx = 0; idx < calls.length; idx++) {
         const call = calls[idx];
         const toolName = String(call?.name || '').trim();
+        const schemaError = validateToolCall(call, schemaMap, { allowedNames });
+        if (schemaError) {
+            recordInvalid(call, schemaError);
+            continue;
+        }
         if (toolName === 'luker_rpg_extract_done') {
             if (roundInvalidReason) {
                 executedCalls.push({
@@ -3928,7 +4027,7 @@ async function extractNodesWithLLM(context, store, settings, schema, messageBatc
     }
 
     const apiPresetName = String(settings.extractApiPresetName || '').trim();
-    const promptPresetName = String(settings.extractPresetName || '').trim();
+    const promptPresetName = resolveMgPresetRef(context, settings.extractPresetName);
     const forceUpdateTypes = new Set(
         schema
             .filter(item => item && typeof item === 'object' && item.forceUpdate)
@@ -4087,20 +4186,15 @@ async function extractNodesWithLLM(context, store, settings, schema, messageBatc
         for (let continuation = 0; continuation <= maxContinuations; continuation++) {
             let response = null;
             try {
-                response = await requestToolCallsWithRetry(context, settings, {
+                response = await requestToolTurn(context, settings, {
                     taskMessages: roundMessages,
                     runtimeWorldInfo: resolvedExtractWorldInfo,
                     apiPresetName,
                     llmPresetName: promptPresetName,
                     tools,
-                    allowedNames,
                     retriesOverride: 0,
                     abortSignal: options?.abortSignal || null,
-                    // An empty or text-only reply returns [] so the attempt
-                    // immediately fails the refusal gate and advances to retry.
-                    includeAssistantText: true,
                     substituteMacros: true,
-                    allowEmptyResponse: true,
                     reservedToolCallIds: usedToolCallIds,
                     rpmBucket: MODULE_NAME,
                     logLabel: `${MODULE_NAME}:extract`,
@@ -4114,7 +4208,7 @@ async function extractNodesWithLLM(context, store, settings, schema, messageBatc
                 }
                 lastRetryableError = error;
                 retryReason = `request_error: ${String(error?.message || error)}`;
-                retryCategory = error?.__toolCallValidation ? 'invalid' : 'request';
+                retryCategory = 'request';
                 console.warn(`[${MODULE_NAME}] Extract request failed. Retrying semantic pass (${attempt + 1}/${semanticRetries})...`, error);
                 break;
             }
@@ -4127,6 +4221,8 @@ async function extractNodesWithLLM(context, store, settings, schema, messageBatc
             }
 
             const { executedCalls, doneAccepted, roundFailure } = evaluateExtractionToolRound(calls, {
+                tools,
+                allowedNames,
                 specByToolName,
                 editableNodes,
                 requiredTypes,
@@ -4146,25 +4242,19 @@ async function extractNodesWithLLM(context, store, settings, schema, messageBatc
                         usedToolCallIds.add(id);
                     }
                 }
-                const prevLen = roundMessages.length;
-                appendStandardToolRoundMessages(
-                    roundMessages,
-                    executedCalls,
-                    response?.assistantText || '',
-                    {
-                        reasoning: response?.reasoning || '',
-                        signature: response?.signature || null,
-                        reasoningBlocks: response?.reasoningBlocks || null,
-                        reasoningDetails: response?.reasoningDetails || null,
-                        nativeParts: response?.nativeParts || null,
-                        nativeContentBlocks: response?.nativeContentBlocks || null,
-                        responsesOutputItems: response?.responsesOutputItems || null,
-                    },
-                );
-                for (let m = prevLen; m < roundMessages.length; m++) {
-                    roundMessages[m].substituteMacros = false;
-                    roundMessages[m].applyPluginRegex = false;
-                }
+                const assistantMessage = buildAssistantTurnMessage(response, {
+                    extra: { substituteMacros: false, applyPluginRegex: false },
+                });
+                const toolMessages = executedCalls.map(executed => ({
+                    role: 'tool',
+                    tool_call_id: executed.id,
+                    content: typeof executed.result === 'string'
+                        ? executed.result
+                        : JSON.stringify(executed.result ?? {}),
+                    substituteMacros: false,
+                    applyPluginRegex: false,
+                }));
+                roundMessages.push(assistantMessage, ...toolMessages);
                 continue;
             }
 
@@ -5169,29 +5259,32 @@ async function buildExtractionCrawlGraph(context, store, settings, schema, messa
             `Exploration round ${round}/${maxRounds}. Reads used: ${readKeys.size}/${maxReads}.`,
             'Call one or more read tools, or call luker_rpg_extract_crawl_done.',
         ].filter(Boolean).join('\n\n');
-        const calls = await requestToolCallsWithRetry(context, settings, {
+        const turn = await requestToolTurn(context, settings, {
             taskMessages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: prompt }],
             apiPresetName: settings.extractApiPresetName || '',
-            llmPresetName: settings.extractPresetName || '',
+            llmPresetName: resolveMgPresetRef(context, settings.extractPresetName),
             tools,
-            allowedNames: CRAWL_READ_TOOL_NAMES,
             // Crawl is a read-only warm-up; unlike the extract pass there is no
-            // semantic-retry loop around this call, so transient tool-parse
+            // semantic-retry loop around this call, so transient transport/parse
             // failures fall back to the user's toolCallRetryMax instead of
             // hard-failing the whole extraction.
             retriesOverride: normalizeToolCallRetryMax(settings?.toolCallRetryMax, 0),
             abortSignal: options?.abortSignal || null,
-            // A reply without read calls ends exploration (the
-            // `calls.length === 0` break below) instead of retrying.
             substituteMacros: true,
-            allowEmptyResponse: true,
             rpmBucket: MODULE_NAME,
             logLabel: `${MODULE_NAME}:crawl`,
             onRetry: ({ attemptIndex, maxRetries }) => notifyExtractionRetry('request', attemptIndex, maxRetries),
         });
+        const calls = Array.isArray(turn?.toolCalls) ? turn.toolCalls : [];
+        const crawlSchemaMap = buildToolSchemaMap(tools);
         let done = false;
         for (const call of calls) {
             const name = String(call?.name || '');
+            const schemaErr = validateToolCall(call, crawlSchemaMap, { allowedNames: CRAWL_READ_TOOL_NAMES });
+            if (schemaErr) {
+                observations.push({ tool: name, args: call?.args, result: null, error: schemaErr });
+                continue;
+            }
             const args = call?.args && typeof call.args === 'object' ? call.args : {};
             if (name === 'luker_rpg_extract_crawl_done') {
                 done = true;
@@ -6223,7 +6316,7 @@ async function runQueryRewrite(context, settings, queryBundle, opts = {}) {
     if (!apiPresetName) {
         return null;
     }
-    const llmPresetName = String(settings?.ragRewriteLlmPresetName || '').trim();
+    const llmPresetName = resolveMgPresetRef(context, settings?.ragRewriteLlmPresetName);
     const systemPrompt = readStoredPrompt(settings?.ragRewriteSystemPrompt, 'Query rewrite system prompt');
     const recentMessages = Array.isArray(queryBundle?.recent_messages) ? queryBundle.recent_messages : [];
     if (recentMessages.length === 0) {
@@ -6285,22 +6378,19 @@ function buildLastUserAnchorFromMessages(messages) {
     }
     for (let i = messages.length - 1; i >= 0; i--) {
         const message = messages[i];
-        if (!message || message.is_system) {
+        if (!message || !message.is_user) {
             continue;
         }
-        if (!message.is_user) {
-            continue;
+        let assistantFloor = 0;
+        for (let j = 0; j <= i; j += 1) {
+            if (isExtractableAssistantMessage(messages[j])) {
+                assistantFloor += 1;
+            }
         }
-        const playableFloor = messages
-            .slice(0, i + 1)
-            .reduce((count, item) => count + (item && !item.is_system ? 1 : 0), 0);
-        const assistantFloor = messages
-            .slice(0, i + 1)
-            .reduce((count, item) => count + (item && !item.is_system && !item.is_user ? 1 : 0), 0);
         const text = String(message.mes ?? '');
         return {
+            chatIndex: i,
             floor: i + 1,
-            playableFloor,
             assistantFloor,
             hash: String(getStringHash(text)),
         };
@@ -6334,22 +6424,25 @@ function canReuseLatestRecallSnapshot(chatKey, anchor) {
     }
     const storedFloor = Number(latestRecallSnapshot.anchorFloor);
     const incomingFloor = Number(anchor.floor);
-    const storedPlayableFloor = Number(latestRecallSnapshot.anchorPlayableFloor);
-    const incomingPlayableFloor = Number(anchor.playableFloor);
-    const floorMatched = Number.isFinite(storedPlayableFloor) && Number.isFinite(incomingPlayableFloor)
-        ? storedPlayableFloor === incomingPlayableFloor
-        : storedFloor === incomingFloor;
-    return floorMatched
+    return Number.isFinite(storedFloor)
+        && storedFloor > 0
+        && storedFloor === incomingFloor
         && String(latestRecallSnapshot.anchorHash || '') === String(anchor.hash || '');
 }
 
-function shouldPreserveLatestRecallSnapshotForAssistantMutation(context, fromSeq) {
+function shouldPreserveLatestRecallSnapshotForAssistantMutation(context, fromSeq, fromChatIndex = null) {
     if (!latestRecallSnapshot || typeof latestRecallSnapshot !== 'object') {
         return false;
     }
     const chatKey = getChatKey(context);
     if (String(latestRecallSnapshot.chatKey || '') !== String(chatKey || '')) {
         return false;
+    }
+    const anchorChatIndex = Number.isInteger(latestRecallSnapshot.anchorChatIndex)
+        ? latestRecallSnapshot.anchorChatIndex
+        : (Number.isInteger(latestRecallSnapshot.anchorFloor) ? latestRecallSnapshot.anchorFloor - 1 : -1);
+    if (Number.isInteger(fromChatIndex) && fromChatIndex >= 0 && anchorChatIndex >= 0) {
+        return fromChatIndex > anchorChatIndex;
     }
     const anchorAssistantFloor = Number(latestRecallSnapshot.anchorAssistantFloor);
     const affectedAssistantSeq = Number(fromSeq);
@@ -6707,7 +6800,7 @@ async function chooseRecallRoute(context, settings, recallState) {
                 { role: 'user', content: routeInputTail },
             ],
             apiPresetName: settings.recallApiPresetName || '',
-            promptPresetName: String(settings.recallPresetName || '').trim(),
+            promptPresetName: resolveMgPresetRef(context, settings.recallPresetName),
             includeWorldInfo: settings?.recallIncludeWorldInfo !== false,
             worldInfoMessages: Array.isArray(recallState?.worldInfoMessages) ? recallState.worldInfoMessages : null,
             runtimeWorldInfo: recallState?.runtimeWorldInfo && typeof recallState.runtimeWorldInfo === 'object'
@@ -6914,7 +7007,7 @@ async function chooseFocusNodes(context, settings, recallState) {
                 { role: 'user', content: finalizeInputTail },
             ],
             apiPresetName: settings.recallApiPresetName || '',
-            promptPresetName: String(settings.recallPresetName || '').trim(),
+            promptPresetName: resolveMgPresetRef(context, settings.recallPresetName),
             includeWorldInfo: settings?.recallIncludeWorldInfo !== false,
             worldInfoMessages: Array.isArray(recallState?.worldInfoMessages) ? recallState.worldInfoMessages : null,
             runtimeWorldInfo: recallState?.runtimeWorldInfo && typeof recallState.runtimeWorldInfo === 'object'
@@ -8533,8 +8626,8 @@ async function injectMemoryPrompts(context, payload) {
     latestRecallSnapshot = anchor
         ? {
             chatKey,
+            anchorChatIndex: anchor.chatIndex,
             anchorFloor: anchor.floor,
-            anchorPlayableFloor: anchor.playableFloor,
             anchorAssistantFloor: anchor.assistantFloor,
             anchorHash: anchor.hash,
             blocks: structuredClone(blocks),
@@ -10413,7 +10506,7 @@ async function refreshMemoryStoreCacheFromFloorState(runtimeContext, chatKey) {
  * `eventSource.emit`), so `refreshMemoryStoreCacheFromFloorState` replays
  * the post-truncate / post-swipe log.
  */
-async function applyMutationInvalidationImpl(fromSeq = null, { scheduleReplay = false, kind = 'delete' } = {}) {
+async function applyMutationInvalidationImpl(fromSeq = null, { scheduleReplay = false, kind = 'delete', fromChatIndex = null } = {}) {
     const liveContext = getContext();
     const chatKey = getChatKey(liveContext);
     if (!chatKey || chatKey === 'invalid_target') {
@@ -10423,8 +10516,15 @@ async function applyMutationInvalidationImpl(fromSeq = null, { scheduleReplay = 
     const normalizedFromSeq = Number.isFinite(Number(fromSeq)) && Number(fromSeq) > 0
         ? Math.max(1, Math.floor(Number(fromSeq)))
         : null;
+    const normalizedFromChatIndex = Number.isInteger(fromChatIndex) && fromChatIndex >= 0
+        ? fromChatIndex
+        : null;
     const isCurrentChat = getChatKey(liveContext) === chatKey;
-    const preserveLatestRecallSnapshot = shouldPreserveLatestRecallSnapshotForAssistantMutation(liveContext, normalizedFromSeq);
+    const preserveLatestRecallSnapshot = shouldPreserveLatestRecallSnapshotForAssistantMutation(
+        liveContext,
+        normalizedFromSeq,
+        normalizedFromChatIndex,
+    );
     if (!preserveLatestRecallSnapshot) {
         latestRecallSnapshot = null;
     }
@@ -10564,9 +10664,9 @@ function applyMutationInvalidation(fromSeq = null, opts = {}) {
 //   'refresh': fromSeq's content changed in place (swipe / continue /
 //              append / appendfinal). That seq needs to be re-extracted
 //              against the new text, so we also flag a rerun.
-function scheduleMutationInvalidation(fromSeq, kind = 'delete') {
+function scheduleMutationInvalidation(fromSeq, kind = 'delete', fromChatIndex = null) {
     queueMicrotask(() => {
-        applyMutationInvalidation(fromSeq, { scheduleReplay: true, kind })
+        applyMutationInvalidation(fromSeq, { scheduleReplay: true, kind, fromChatIndex })
             .catch(error => {
                 console.error(`[${MODULE_NAME}] applyMutationInvalidation failed`, error);
             });
@@ -10883,12 +10983,20 @@ jQuery(async () => {
     // `pendingMutationInvalidation` — see `_handleWiBeforeScan`.
     context.eventSource.on(context.eventTypes.MESSAGE_DELETED, (_messageCount, mutationMeta) => {
         const runtimeContext = getContext();
-        const assistantFromSeq = Number(mutationMeta?.deletedAssistantSeqFrom || 0);
-        const playableFromSeq = Number(mutationMeta?.deletedPlayableSeqFrom || 0);
-        const fromSeq = Number.isFinite(assistantFromSeq) && assistantFromSeq > 0
-            ? assistantFromSeq
-            : findAssistantSeqFromPlayableSeq(runtimeContext, playableFromSeq);
-        scheduleMutationInvalidation(fromSeq, 'delete');
+        const deletedFromIndex = Number.isInteger(mutationMeta?.deletedFromIndex) && mutationMeta.deletedFromIndex >= 0
+            ? mutationMeta.deletedFromIndex
+            : null;
+        let fromSeq = null;
+        if (deletedFromIndex !== null) {
+            fromSeq = findFirstAffectedAssistantSeqAfterDeletion(runtimeContext, deletedFromIndex);
+        } else {
+            const assistantFromSeq = Number(mutationMeta?.deletedAssistantSeqFrom || 0);
+            const playableFromSeq = Number(mutationMeta?.deletedPlayableSeqFrom || 0);
+            fromSeq = Number.isFinite(assistantFromSeq) && assistantFromSeq > 0
+                ? assistantFromSeq
+                : findAssistantSeqFromPlayableSeq(runtimeContext, playableFromSeq);
+        }
+        scheduleMutationInvalidation(fromSeq, 'delete', deletedFromIndex);
     });
     if (context.eventTypes.MESSAGE_SWIPED) {
         context.eventSource.on(context.eventTypes.MESSAGE_SWIPED, (messageId, _meta) => {
@@ -10898,7 +11006,8 @@ jQuery(async () => {
             // type='first_message' filter in the MESSAGE_RECEIVED branch below.
             if (Number(messageId) === 0) return;
             const fromSeq = findAffectedAssistantSeqFromMessageIndex(getContext(), messageId);
-            scheduleMutationInvalidation(fromSeq, 'refresh');
+            const fromChatIndex = Number.isInteger(Number(messageId)) && Number(messageId) >= 0 ? Number(messageId) : null;
+            scheduleMutationInvalidation(fromSeq, 'refresh', fromChatIndex);
         });
     }
     if (context.eventTypes.MESSAGE_RECEIVED) {
@@ -10908,7 +11017,8 @@ jQuery(async () => {
                 return;
             }
             const fromSeq = findAffectedAssistantSeqFromMessageIndex(getContext(), messageId);
-            scheduleMutationInvalidation(fromSeq, 'refresh');
+            const fromChatIndex = Number.isInteger(Number(messageId)) && Number(messageId) >= 0 ? Number(messageId) : null;
+            scheduleMutationInvalidation(fromSeq, 'refresh', fromChatIndex);
         });
     }
     context.eventSource.on(context.eventTypes.CHAT_CHANGED, async () => {

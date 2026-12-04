@@ -172,6 +172,7 @@ export function mountOrchestraLens({ source, container = document.body, hostApp 
         editBlockedReason,
         fieldsOf: (id) => (draftsActive() ? agentFields(snapshot.target.mode, drafts.profile(), id) : []),
         modelOptions: () => modelOptions,
+        hasModelOptions: () => modelOptionsLoaded,
         reloadModelOptions: () => reloadModelOptions(),
         openAi: (text = '') => openWorkbenchAi(text),
         diagnose(key, step = 0) {
@@ -619,7 +620,10 @@ export function mountOrchestraLens({ source, container = document.body, hostApp 
                 drafts.setBase(next.target, next.profile);
             }
             rebuildFlow();
-            void ensureModelOptions().then(() => { if (store.get().selectedAgent) inspector.render(); });
+            void ensureModelOptions().then(() => {
+                if (store.get().selectedAgent) inspector.render();
+                if (store.get().view === 'settings') views.settings.render();
+            });
             const patch = { status: 'ready', error: null };
             if (chatChanged) Object.assign(patch, { pinnedRunId: '', selectedSegment: '' });
             if (store.get().selectedAgent && !flow.agents[store.get().selectedAgent] && !app.run()?.lanes.some(l => l.agentId === store.get().selectedAgent)) patch.selectedAgent = '';
@@ -663,7 +667,17 @@ export function mountOrchestraLens({ source, container = document.body, hostApp 
         flowView.onRunUpdate?.();
         if (store.get().view === 'setup') setupView.onDraftChange();
     });
-    const unsubscribeSource = source.subscribe?.(() => scheduleReload()) || (() => {});
+    const unsubscribeSource = source.subscribe?.((kind) => {
+        if (kind === 'presets') {
+            void reloadModelOptions().then(() => {
+                if (destroyed) return;
+                if (store.get().selectedAgent) inspector.render();
+                if (store.get().view === 'settings') views.settings.render();
+            });
+            return;
+        }
+        scheduleReload();
+    }) || (() => {});
 
     const renderLive = () => {
         if (destroyed) return;

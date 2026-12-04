@@ -155,10 +155,13 @@ import {
 } from './constants.js';
 
 // Routers
-import { router as usersPublicRouter } from './endpoints/users-public.js';
-import { router as syncRouter } from './endpoints/sync.js';
+import { createLanMigrationTransferRouter, router as usersPublicRouter } from './endpoints/users-public.js';
+import { createSyncProtocolRouter, router as syncRouter } from './endpoints/sync.js';
+import { configureManagedLanListener, createManagedProtocolApp, managedLanListener } from './lan-listener.js';
 import { syncWriteGateMiddleware } from './sync/in-progress-gate.js';
-import { startSyncService } from './sync/sync-service.js';
+import { listOwners, startSyncService } from './sync/sync-service.js';
+import { readRegistry } from './sync/state.js';
+import { isPrivateSyncPermitted } from './sync/net-guard.js';
 import { router as storageHealthRouter } from './endpoints/storage-health.js';
 import { createRendererCaptureRouter } from './endpoints/renderer-capture.js';
 import { init as statsInit, onExit as statsOnExit } from './endpoints/stats.js';
@@ -397,42 +400,18 @@ app.use('/lib/tokenizers/web-tokenizers', express.static(
     path.join(serverDirectory, 'node_modules/@agnai/web-tokenizers/lib'),
     { maxAge: '7d', immutable: true },
 ));
-app.use('/lib/tokenizers/js-tiktoken', express.static(
-    path.join(serverDirectory, 'node_modules/js-tiktoken/dist'),
+app.use('/lib/tokenizers/tiktoken/lite', express.static(
+    path.join(serverDirectory, 'node_modules/tiktoken/lite'),
+    { maxAge: '7d', immutable: true },
+));
+app.use('/lib/tokenizers/tiktoken/encoders', express.static(
+    path.join(serverDirectory, 'node_modules/tiktoken/encoders'),
     { maxAge: '7d', immutable: true },
 ));
 app.use('/tokenizers', express.static(
     path.join(serverDirectory, 'src/tokenizers'),
     { maxAge: '7d', immutable: true },
 ));
-
-// js-tiktoken's chunk module does `import base64 from 'base64-js'` (bare specifier),
-// which browsers can't resolve without an import map or bundler. Synthesize a
-// single-file ESM that inlines base64-js as an IIFE shim. Computed once, cached
-// in memory, auto-updates when js-tiktoken / base64-js change on disk.
-let __tiktokenBundle = null;
-function getTiktokenBundle() {
-    if (__tiktokenBundle) return __tiktokenBundle;
-    const distDir = path.join(serverDirectory, 'node_modules/js-tiktoken/dist');
-    const chunkName = fs.readdirSync(distDir).find(f => f.startsWith('chunk-') && f.endsWith('.js'));
-    if (!chunkName) throw new Error('Could not locate js-tiktoken chunk file');
-    const base64js = fs.readFileSync(path.join(serverDirectory, 'node_modules/base64-js/index.js'), 'utf8');
-    let chunk = fs.readFileSync(path.join(distDir, chunkName), 'utf8');
-    const shim = `const base64 = (() => { const exports = {}; const module = { exports };\n${base64js}\nreturn module.exports; })();`;
-    chunk = chunk.replace(/^import base64 from 'base64-js';/m, shim);
-    __tiktokenBundle = chunk;
-    return __tiktokenBundle;
-}
-app.get('/lib/tokenizers/js-tiktoken-bundle.js', (_req, res) => {
-    try {
-        res.type('application/javascript')
-            .set('Cache-Control', 'public, max-age=3600, must-revalidate')
-            .send(getTiktokenBundle());
-    } catch (err) {
-        console.error('Failed to synthesize js-tiktoken bundle:', err);
-        res.status(500).type('text/plain').send('// js-tiktoken bundle synthesis failed: ' + err.message);
-    }
-});
 
 // @agnai/sentencepiece-js ships pure CommonJS (`var fs = require('fs')` and
 // `exports.SentencePieceProcessor = ...`), which browsers can't load natively.
@@ -499,6 +478,20 @@ app.use('/api/users', usersPublicRouter);
 // monitors (k8s, load balancers, uptime checks) can poll without
 // credentials. Returns engine kind + latency on success, 503 on ping failure.
 app.use('/api/storage', storageHealthRouter);
+
+configureManagedLanListener({
+    getCliArgs: () => cliArgs,
+    createProtocolApp: () => createManagedProtocolApp({
+        syncProtocolRouter: createSyncProtocolRouter({ lanListener: managedLanListener }),
+        migrationTransferRouter: createLanMigrationTransferRouter({
+            onTransferStart: token => managedLanListener.markMigrationInFlight(token),
+            onTransferEnd: token => { void managedLanListener.releaseMigrationHold(token); },
+        }),
+    }),
+    listOwners,
+    readRegistry,
+    isPermitted: isPrivateSyncPermitted,
+});
 
 // LAN-sync protocol. Mounted alongside the public router so peer-to-peer
 // session traffic (`/session/*`, bearer-token auth) is reachable without a
@@ -712,6 +705,11 @@ async function preSetupTasks() {
             } catch (error) {
                 console.error('Failed to clean up server plugins before shutdown:', error);
             }
+        }
+        try {
+            await managedLanListener.dispose();
+        } catch (error) {
+            console.error('Failed to stop managed LAN protocol listener before shutdown:', error);
         }
         diskCache.dispose();
         setWindowTitle(consoleTitle);

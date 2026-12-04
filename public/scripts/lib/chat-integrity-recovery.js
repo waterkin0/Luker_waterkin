@@ -338,10 +338,11 @@ export function createChatIntegrityStore({ getActiveTarget, getLiveChatMetadata,
         return Boolean(key && pendingForceOverwriteTargets.has(key));
     }
 
-    function rememberMetadataSnapshot(target, metadata) {
+    function rememberMetadataSnapshot(target, metadata, { takeOwnership = false } = {}) {
         const key = getChatMetadataSnapshotKey(target);
         if (!key) return;
-        metadataSnapshots.set(key, clone(isPlainObject(metadata) ? metadata : {}));
+        const normalized = isPlainObject(metadata) ? metadata : {};
+        metadataSnapshots.set(key, takeOwnership && isPlainObject(metadata) ? normalized : clone(normalized));
     }
 
     function getMetadataSnapshot(target) {
@@ -356,15 +357,14 @@ export function createChatIntegrityStore({ getActiveTarget, getLiveChatMetadata,
         return key ? (metadataSnapshots.get(key) ?? null) : null;
     }
 
-    function rememberMessageSnapshot(target, messages, { owned = false } = {}) {
+    function rememberMessageSnapshot(target, messages, { takeOwnership = false } = {}) {
         const key = getChatMetadataSnapshotKey(target);
         if (!key) return;
         if (!Array.isArray(messages)) {
             messageSnapshots.delete(key);
             return;
         }
-        // Save paths may pass an already normalized, private snapshot.
-        messageSnapshots.set(key, owned ? messages : clone(messages));
+        messageSnapshots.set(key, takeOwnership ? messages : clone(messages));
     }
 
     function getMessageSnapshot(target) {

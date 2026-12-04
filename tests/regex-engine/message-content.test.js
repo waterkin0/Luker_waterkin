@@ -1,9 +1,13 @@
-/** @jest-environment jsdom */
+/**
+ * @jest-environment jsdom
+ * @jest-environment-options {"customExportConditions":["node","node-addons"]}
+ */
 
 import { jest } from '@jest/globals';
 import morphdom from 'morphdom';
+import * as libStub from '../util/lib-stub.js';
 
-jest.unstable_mockModule('../../public/lib.js', () => ({ morphdom }));
+jest.unstable_mockModule('../../public/lib.js', () => ({ ...libStub, morphdom }));
 const { patchMessageContent, setMessageContent } = await import('../../public/scripts/util/message-content.js');
 const prepareEvent = 'luker:prepare-message-reformat';
 

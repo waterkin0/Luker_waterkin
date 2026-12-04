@@ -1,6 +1,6 @@
 import { DOMPurify, Fuse } from '../../../lib.js';
 
-import { activateSendButtons, CONNECT_API_MAP, deactivateSendButtons, event_types, eventSource, main_api, online_status, saveSettingsDebounced } from '../../../script.js';
+import { activateSendButtons, CONNECT_API_MAP, deactivateSendButtons, event_types, eventSource, main_api, online_status, saveSettings, saveSettingsDebounced } from '../../../script.js';
 import { extension_settings, getContext, renderExtensionTemplateAsync } from '../../extensions.js';
 import { callGenericPopup, Popup, POPUP_RESULT, POPUP_TYPE } from '../../popup.js';
 import { SlashCommand } from '../../slash-commands/SlashCommand.js';
@@ -29,6 +29,15 @@ import { normalizeNetworkProxyUrl } from './network-proxy.js';
 import { clampAutoContinueMaxAttempts } from './auto-continue-truncated.js';
 import { resolveChatSourceFromApiAlias } from './profile-resolver.js';
 import {
+    ALLOW_EMPTY,
+    CC_COMMANDS,
+    TC_COMMANDS,
+    getCommandsForMode,
+    normalizeConnectionProfile as normalizeConnectionProfileCore,
+    resolveProfileCommandExecution,
+    resolveProfileMode as resolveProfileModeCore,
+} from './profile-normalization.js';
+import {
     createEmbeddingProfileStub,
     deleteEmbeddingProfile,
     createRerankProfileStub,
@@ -52,94 +61,6 @@ const DEFAULT_SETTINGS = {
     profiles: [],
     selectedProfile: null,
 };
-
-// Commands that can record an empty value into the profile
-const ALLOW_EMPTY = [
-    'start-reply-with',
-    'custom-include-body',
-    'custom-exclude-body',
-    'custom-include-headers',
-];
-
-const CC_COMMANDS = [
-    'api',
-    // Keep duplicated API application for legacy command sequencing consistency.
-    'api',
-    'api-url',
-    'custom-models',
-    'model',
-    'proxy',
-    'base-url',
-    'stop-strings',
-    'start-reply-with',
-    'reasoning-template',
-    'prompt-post-processing',
-    'function-calling-plain-text',
-    'function-calling-plain-text-error-retry',
-    'function-calling-plain-text-error-retry-max-attempts',
-    'claude-enable-system-prompt-cache',
-    'claude-extended-ttl',
-    'claude-caching-at-depth',
-    'gemini-enable-system-prompt-cache',
-    'gemini-enable-history-cache',
-    'gemini-cache-keep-recent-turns',
-    'openrouter-providers',
-    'openrouter-quantizations',
-    'openrouter-allow-fallbacks',
-    'openrouter-use-fallback',
-    'openrouter-middleout',
-    'custom-include-body',
-    'custom-exclude-body',
-    'custom-include-headers',
-    'secret-id',
-];
-
-const TC_COMMANDS = [
-    'api',
-    'preset',
-    'api-url',
-    'model',
-    'sysprompt',
-    'sysprompt-state',
-    'instruct',
-    'context',
-    'instruct-state',
-    'tokenizer',
-    'stop-strings',
-    'start-reply-with',
-    'reasoning-template',
-    'secret-id',
-];
-
-// Pure-data fields stored on embedding-mode profiles. These are NOT slash commands —
-// embedding profiles are not "applied" globally; consumers look them up by id and
-// hand them to the EmbeddingService. The list is used by normalize / FANCY_NAMES.
-const EMBED_COMMANDS = [
-    'source',
-    'model',
-    'api-url',
-    'proxy-password',
-    'secret-id',
-    // Per-provider knobs:
-    'jina-late-chunking',
-    'jina-dimensions',
-    'jina-task',
-    'ollama-keep',
-    'siliconflow-endpoint',
-    'workers-ai-account-id',
-    'vertexai-region',
-    'vertexai-auth-mode',
-    'vertexai-express-project-id',
-];
-
-// Pure-data fields stored on rerank-mode profiles.
-const RERANK_COMMANDS = [
-    'source',
-    'model',
-    'api-url',
-    'proxy-password',
-    'secret-id',
-];
 
 const FANCY_NAMES = {
     'gemini-enable-history-cache': 'Cache stable Gemini history',
@@ -391,102 +312,12 @@ function parseCachingAtDepth(value) {
     return numeric < 0 ? -1 : numeric;
 }
 
-function getCommandsForMode(mode) {
-    switch (mode) {
-        case 'cc': return CC_COMMANDS;
-        case 'tc': return TC_COMMANDS;
-        case 'embed': return EMBED_COMMANDS;
-        case 'rerank': return RERANK_COMMANDS;
-        default: return TC_COMMANDS;
-    }
-}
-
 function resolveProfileMode(profile) {
-    const explicitMode = String(profile?.mode || '').trim().toLowerCase();
-    if (explicitMode === 'cc' || explicitMode === 'tc' || explicitMode === 'embed' || explicitMode === 'rerank') {
-        return explicitMode;
-    }
-
-    const apiAlias = String(profile?.api || '').trim().toLowerCase();
-    const selectedApi = String(CONNECT_API_MAP?.[apiAlias]?.selected || '').trim().toLowerCase();
-    if (selectedApi === 'openai') {
-        return 'cc';
-    }
-    if (selectedApi) {
-        return 'tc';
-    }
-
-    return main_api === 'openai' ? 'cc' : 'tc';
+    return resolveProfileModeCore(profile, { connectApiMap: CONNECT_API_MAP, mainApi: main_api });
 }
 
 function normalizeConnectionProfile(profile) {
-    if (!profile || typeof profile !== 'object') {
-        return false;
-    }
-
-    let mutated = false;
-    const nextMode = resolveProfileMode(profile);
-    if (profile.mode !== nextMode) {
-        profile.mode = nextMode;
-        mutated = true;
-    }
-
-    // Legacy cc profiles built before the per-profile custom-models rewire
-    // have no 'custom-models' field. Without it, applyConnectionProfile's
-    // "!argument → continue" gate would skip the field entirely, leaving
-    // the buffer from a previous profile intact — which contradicts every
-    // other profile field (base-url / openrouter-providers / …) that
-    // always overrides on apply. Backfill to '[]' so legacy profiles read
-    // as "this profile declares no custom models" and clear the buffer on
-    // apply. Users rebuild inside each profile.
-    if (nextMode === 'cc' && !Object.hasOwn(profile, 'custom-models')) {
-        profile['custom-models'] = '[]';
-        mutated = true;
-    }
-
-    if (profile['stop-strings'] === '') {
-        delete profile['stop-strings'];
-        mutated = true;
-    }
-
-    if (Object.hasOwn(profile, 'regex-preset')) {
-        delete profile['regex-preset'];
-        mutated = true;
-    }
-
-    const activeCommands = new Set(getCommandsForMode(nextMode));
-    // Strip fields belonging to other modes. Use the union of all foreign-mode fields.
-    const allModes = ['cc', 'tc', 'embed', 'rerank'];
-    const foreignFields = new Set();
-    for (const m of allModes) {
-        if (m === nextMode) continue;
-        for (const f of getCommandsForMode(m)) {
-            if (!activeCommands.has(f)) foreignFields.add(f);
-        }
-    }
-
-    for (const field of foreignFields) {
-        if (Object.hasOwn(profile, field)) {
-            delete profile[field];
-            mutated = true;
-        }
-    }
-
-    if (!Array.isArray(profile.exclude)) {
-        if (profile.exclude !== undefined) {
-            profile.exclude = [];
-            mutated = true;
-        }
-        return mutated;
-    }
-
-    const nextExclude = profile.exclude.filter(command => activeCommands.has(command));
-    if (nextExclude.length !== profile.exclude.length) {
-        profile.exclude = nextExclude;
-        mutated = true;
-    }
-
-    return mutated;
+    return normalizeConnectionProfileCore(profile, { connectApiMap: CONNECT_API_MAP, mainApi: main_api });
 }
 
 function getCommandsForProfile(profile) {
@@ -665,7 +496,7 @@ async function createConnectionProfile(forceName = null) {
 
 /**
  * Deletes the selected connection profile.
- * @returns {Promise<void>}
+ * @returns {Promise<boolean>}
  */
 async function deleteConnectionProfile(profileId = extension_settings.connectionManager.selectedProfile) {
     const selectedProfile = String(profileId || '');
@@ -673,16 +504,17 @@ async function deleteConnectionProfile(profileId = extension_settings.connection
         return false;
     }
 
-    const index = extension_settings.connectionManager.profiles.findIndex(p => p.id === selectedProfile);
-    if (index === -1) {
+    const profiles = extension_settings.connectionManager.profiles;
+    const profile = profiles.find(p => p.id === selectedProfile);
+    if (!profile) {
         return false;
     }
 
-    const profile = extension_settings.connectionManager.profiles[index];
     const name = profile.name;
     const confirm = await Popup.show.confirm(t`Are you sure you want to delete the selected profile?`, name);
 
-    if (!confirm) {
+    const index = extension_settings.connectionManager.profiles.indexOf(profile);
+    if (!confirm || index === -1) {
         return false;
     }
 
@@ -690,7 +522,7 @@ async function deleteConnectionProfile(profileId = extension_settings.connection
     if (extension_settings.connectionManager.selectedProfile === selectedProfile) {
         extension_settings.connectionManager.selectedProfile = null;
     }
-    saveSettingsDebounced();
+    await saveSettings();
 
     await eventSource.emit(event_types.CONNECTION_PROFILE_DELETED, profile);
     return true;
@@ -720,15 +552,32 @@ async function deleteConnectionProfilesWithUndo(profileIds, refresh) {
     const wasSelected = removed.some((profile) => profile.id === selectedId);
     const snapshots = structuredClone(removed);
 
+    const removedEntries = [];
     for (let index = extension_settings.connectionManager.profiles.length - 1; index >= 0; index--) {
-        if (requested.has(extension_settings.connectionManager.profiles[index].id)) {
+        const entry = extension_settings.connectionManager.profiles[index];
+        if (requested.has(entry.id)) {
+            removedEntries.push({ index, profile: structuredClone(entry) });
             extension_settings.connectionManager.profiles.splice(index, 1);
         }
     }
     if (wasSelected) {
         extension_settings.connectionManager.selectedProfile = null;
     }
-    saveSettingsDebounced();
+    const saved = await saveSettings();
+    if (!saved.ok) {
+        const profiles = extension_settings.connectionManager.profiles;
+        for (let i = removedEntries.length - 1; i >= 0; i--) {
+            const { index, profile } = removedEntries[i];
+            if (!profiles.some((existing) => existing.id === profile.id)) {
+                profiles.splice(Math.min(index, profiles.length), 0, profile);
+            }
+        }
+        if (wasSelected && extension_settings.connectionManager.selectedProfile === null) {
+            extension_settings.connectionManager.selectedProfile = selectedId;
+        }
+        await refresh();
+        return;
+    }
 
     await refresh();
 
@@ -739,7 +588,7 @@ async function deleteConnectionProfilesWithUndo(profileIds, refresh) {
             if (wasSelected) {
                 extension_settings.connectionManager.selectedProfile = selectedId;
             }
-            saveSettingsDebounced();
+            await saveSettings();
             await refresh();
 
             if (wasSelected) {
@@ -826,12 +675,17 @@ async function applyConnectionProfile(profile) {
     ConnectionManagerSpinner.abort();
 
     const commands = getCommandsForMode(mode);
+    const excluded = new Set(Array.isArray(profile.exclude) ? profile.exclude : []);
     const spinner = new ConnectionManagerSpinner();
     spinner.start();
 
     for (const command of commands) {
         if (spinner.isAborted()) {
             throw new Error('Profile application aborted');
+        }
+
+        if (excluded.has(command)) {
+            continue;
         }
 
         if (command === 'proxy' && (Object.hasOwn(profile, 'proxy-url') || Object.hasOwn(profile, 'proxy-password'))) {
@@ -852,11 +706,11 @@ async function applyConnectionProfile(profile) {
             continue;
         }
 
-        const argument = profile[command];
-        const allowEmpty = ALLOW_EMPTY.includes(command);
-        if (!argument && !(allowEmpty && argument === '')) {
+        const step = resolveProfileCommandExecution(profile, command);
+        if (step.skip) {
             continue;
         }
+        const argument = step.argument;
         try {
             // The /api command upstream of us triggers #chat_completion_source.change,
             // which fires an async /status fetch (populates the model dropdown) that
@@ -876,7 +730,7 @@ async function applyConnectionProfile(profile) {
                     throw new Error('Profile application aborted');
                 }
             }
-            const args = getNamedArguments(allowEmpty ? { force: 'true' } : {});
+            const args = getNamedArguments(step.forceEmpty ? { force: 'true' } : {});
             await SlashCommandParser.commands[command].callback(args, argument);
         } catch (error) {
             console.error(`Failed to execute command: ${command} ${argument}`, error);
@@ -2145,7 +1999,7 @@ export async function init() {
         }
         extension_settings.connectionManager.profiles.push(profile);
         extension_settings.connectionManager.selectedProfile = profile.id;
-        saveSettingsDebounced();
+        await saveSettings();
         renderConnectionProfiles(profiles);
         await renderDetailsContent(detailsContent);
         toggleProfileSpecificButtons();
@@ -2163,12 +2017,14 @@ export async function init() {
         }
         const oldProfile = structuredClone(profile);
         await updateConnectionProfile(profile);
+        const saved = await saveSettings();
         await renderDetailsContent(detailsContent);
-        saveSettingsDebounced();
         toggleProfileSpecificButtons();
         await eventSource.emit(event_types.CONNECTION_PROFILE_UPDATED, oldProfile, profile);
         await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, profile.name);
-        toastr.success('Connection profile updated', '', { timeOut: 1500 });
+        if (saved.ok) {
+            toastr.success('Connection profile updated', '', { timeOut: 1500 });
+        }
     });
 
     const deleteButton = document.getElementById('delete_connection_profile');
@@ -2241,9 +2097,6 @@ export async function init() {
             for (const command of newExcludeList) {
                 delete profile[command];
             }
-            if (!saveChanges) {
-                toastr.info('Press "Update" to record them into the profile.', 'Included settings list updated');
-            }
         }
         // "Save and Update" must always re-snapshot from live oai_settings,
         // even when the exclude list is unchanged. Otherwise fields that
@@ -2256,12 +2109,15 @@ export async function init() {
             await updateConnectionProfile(profile);
         }
 
-        if (profile.name !== newName) {
+        const renamed = profile.name !== newName;
+        profile.name = newName;
+        const saved = await saveSettings();
+        if (renamed && saved.ok) {
             toastr.success('Connection profile renamed.');
-            profile.name = newName;
         }
-
-        saveSettingsDebounced();
+        if (excludeListChanged && !saveChanges && saved.ok) {
+            toastr.info('Press "Update" to record them into the profile.', 'Included settings list updated');
+        }
         await eventSource.emit(event_types.CONNECTION_PROFILE_UPDATED, oldProfile, profile);
         renderConnectionProfiles(profiles);
         await renderDetailsContent(detailsContent);
@@ -2498,11 +2354,11 @@ export async function init() {
             }
             extension_settings.connectionManager.profiles.push(profile);
             extension_settings.connectionManager.selectedProfile = profile.id;
-            saveSettingsDebounced();
+            const saved = await saveSettings();
             renderConnectionProfiles(profiles);
             await renderDetailsContent(detailsContent);
             await eventSource.emit(event_types.CONNECTION_PROFILE_CREATED, profile);
-            return profile.name;
+            return saved.ok ? profile.name : '';
         },
     }));
 
@@ -2518,10 +2374,10 @@ export async function init() {
             }
             const oldProfile = structuredClone(profile);
             await updateConnectionProfile(profile);
+            const saved = await saveSettings();
             await renderDetailsContent(detailsContent);
-            saveSettingsDebounced();
             await eventSource.emit(event_types.CONNECTION_PROFILE_UPDATED, oldProfile, profile);
-            return profile.name;
+            return saved.ok ? profile.name : '';
         },
     }));
 

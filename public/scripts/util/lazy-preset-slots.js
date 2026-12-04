@@ -48,6 +48,41 @@ export function peekPresetSlot(bodies, index) {
 }
 
 /**
+ * Returns whether an array currently carries any unhydrated lazy preset slots.
+ * Allows hot-path serializers to skip per-index WeakMap lookups on ordinary arrays.
+ *
+ * @param {unknown} bodies
+ * @returns {boolean}
+ */
+export function hasLazyPresetSlots(bodies) {
+    if (!Array.isArray(bodies)) {
+        return false;
+    }
+    const meta = lazyArrayMeta.get(bodies);
+    return Boolean(meta && meta.slots.size > 0);
+}
+
+/**
+ * Returns the preset name of an unhydrated lazy slot without triggering
+ * synchronous hydration, or `null` when the slot is already hydrated or the
+ * array does not carry lazy preset slots.
+ *
+ * @param {any[]} bodies
+ * @param {number} index
+ * @returns {string | null}
+ */
+export function getLazyPresetSlotName(bodies, index) {
+    if (!Array.isArray(bodies) || !Number.isInteger(index) || index < 0) {
+        return null;
+    }
+    const meta = lazyArrayMeta.get(bodies);
+    if (!meta || !meta.slots.has(index)) {
+        return null;
+    }
+    return meta.slots.get(index) ?? null;
+}
+
+/**
  * Synchronously fetches a single preset document via XHR (`async = false`) to
  * preserve compatibility with synchronous preset array contracts when a caller
  * reads an unselected preset before any async hydration ran.

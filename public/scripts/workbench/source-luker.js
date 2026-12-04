@@ -4,6 +4,7 @@
 // Luker.getContext() and registered platform providers (AskProvider,
 // SuggestRuleProvider, IterateTarget). Zero direct extension imports.
 
+import { BUILTIN_PRESET_REFS, resolvePluginPresetRef } from '../lib/builtin-presets.js';
 import { getFrontendLogsSnapshot } from '../frontend-log-manager.js';
 import { accountLocalStorage } from '../lens-shared/current-account.js';
 import { describeToolChoice, normalizeRequestId, normalizeWireTools } from '../request-inspector-tools.js';
@@ -257,7 +258,19 @@ export async function loadSnapshot(registry = defaultRegistry) {
 export function subscribe(onChange) {
     const ctx = getContext();
     if (!ctx?.eventSource || !ctx?.eventTypes) return () => {};
-    const names = ['CHAT_CHANGED', 'GENERATION_ENDED', 'MESSAGE_DELETED', 'SETTINGS_UPDATED', 'ITEMIZED_PROMPTS_SAVED', 'OAI_PRESET_CHANGED_AFTER', 'CHARACTER_EDITED'];
+    const names = [
+        'CHAT_CHANGED',
+        'GENERATION_ENDED',
+        'MESSAGE_DELETED',
+        'SETTINGS_UPDATED',
+        'ITEMIZED_PROMPTS_SAVED',
+        'OAI_PRESET_CHANGED_AFTER',
+        'PRESET_CHANGED',
+        'PRESET_DELETED',
+        'PRESET_RENAMED',
+        'PRESET_GROUPS_CHANGED',
+        'CHARACTER_EDITED',
+    ];
     const offs = [];
     for (const name of names) {
         const type = ctx.eventTypes[name];
@@ -316,19 +329,11 @@ export async function listAiChoices(registry = defaultRegistry) {
         connections,
         presets,
         native,
-        hasPluginOnly: presets.includes('plugin-only'),
         errors,
     };
 }
 
-function hasPreset(name) {
-    const ctx = getContext();
-    const refs = ctx?.presets?.list?.('openai');
-    if (Array.isArray(refs) && refs.some(r => String(r?.name || r || '').trim() === name)) return true;
-    return (ctx?.getPresetManager?.('openai')?.getAllPresets?.() || []).map(n => String(n).trim()).includes(name);
-}
-
-/** Default generation preset when none is picked: Luker's plugin-only if installed. */
+/** Default generation preset when none is picked: Luker's built-in plugin-only. */
 export function aiTarget(role, settings = readSettings(), registry = defaultRegistry) {
     const own = settings.ai?.[role] || {};
     const def = settings.ai?.default || {};
@@ -347,13 +352,12 @@ export function aiTarget(role, settings = readSettings(), registry = defaultRegi
         native: nat,
         shared: def,
         fallbackConnection: { scope: 'current' },
-        fallbackPreset: hasPreset('plugin-only')
-            ? { scope: 'shared', value: 'plugin-only', implicit: true }
-            : { scope: 'current' },
+        fallbackPreset: { scope: 'builtin', value: BUILTIN_PRESET_REFS.pluginOnly },
     });
+    const resolvePreset = ctx?.presets?.builtins?.resolvePluginPreset || resolvePluginPresetRef;
     return {
         apiPresetName: resolved.connection?.value || '',
-        llmPresetName: resolved.preset?.value || '',
+        llmPresetName: resolvePreset(resolved.preset?.value),
     };
 }
 
@@ -379,18 +383,15 @@ export async function aiRequest(role, { messages, tools = [], signal = null, act
     const ctx = getContext();
     if (!ctx) throw new SourceError('unavailable', 'Luker context is unavailable');
     if (!tools.length) throw new SourceError('bad-call', i18n('An AI call needs at least one tool'));
-    const runnerFn = ctx.iterationLibrary?.runner?.requestToolCallsWithRetry
-        || (await import('../iteration-library/runner.js')).requestToolCallsWithRetry;
+    const runnerFn = ctx.iterationLibrary?.runner?.requestToolTurn
+        || (await import('../iteration-library/runner.js')).requestToolTurn;
     const isAsk = role === 'ask';
     const result = await runnerFn(ctx, { toolCallRetryMax: 2 }, {
         taskMessages: messages,
         runtimeWorldInfo: null,
         ...aiTarget(role),
         tools,
-        allowedNames: new Set(tools.map(t => t?.function?.name).filter(Boolean)),
         abortSignal: signal,
-        includeAssistantText: true,
-        allowNoToolCalls: true,
         // 「问问」属于诊断与咨询任务，不附带角色卡槽位，同时保留用户配置的生成预设（如 plugin-only / 纯破限预设）。
         ...(isAsk ? { includeCharacterCard: false } : {}),
         ...(activity !== undefined ? { activity } : {}),
@@ -404,10 +405,11 @@ export async function aiRequest(role, { messages, tools = [], signal = null, act
         const callExtra = c?.extra_content && typeof c.extra_content === 'object'
             ? structuredClone(c.extra_content)
             : (c?.raw?.extra_content && typeof c.raw.extra_content === 'object' ? structuredClone(c.raw.extra_content) : undefined);
+        const args = c && Object.hasOwn(c, 'args') && c.args !== undefined ? c.args : {};
         return {
             id: String(c?.id || `wb_${Date.now().toString(36)}_${i}`),
             name: String(c?.name || ''),
-            args: c?.args && typeof c.args === 'object' ? c.args : {},
+            args,
             ...(callSig ? { signature: callSig } : {}),
             ...(callExtra ? { extra_content: callExtra } : {}),
         };
@@ -436,11 +438,29 @@ export async function aiRequest(role, { messages, tools = [], signal = null, act
 export async function aiTest(role) {
     const started = Date.now();
     const tools = [{ type: 'function', function: { name: 'wb_ok', description: 'Call this once to confirm the connection works.', parameters: { type: 'object', properties: {}, additionalProperties: false } } }];
-    await aiRequest(role, {
-        messages: [{ role: 'system', content: '这是连接测试。调用 wb_ok 工具一次，不要输出别的。' }, { role: 'user', content: '测试连接' }],
-        tools,
-        activity: false,
-    });
+    const { executeToolTurn } = await import('../iteration-library/runner.js');
+    const messages = [
+        { role: 'system', content: '这是连接测试。调用 wb_ok 工具一次，不要输出别的。' },
+        { role: 'user', content: '测试连接' },
+    ];
+    for (let attempt = 0; attempt <= 2; attempt += 1) {
+        const resp = await aiRequest(role, { messages, tools, activity: false });
+        if (!resp.calls.length) {
+            if (attempt >= 2) throw new Error('Model response did not contain any matching tool calls.');
+            continue;
+        }
+        const { assistantMessage, toolMessages, outcomes } = await executeToolTurn(resp, {
+            tools,
+            execute: () => ({ ok: true }),
+        });
+        if (outcomes.some(o => o.ok && o.name === 'wb_ok')) {
+            return Date.now() - started;
+        }
+        if (attempt >= 2) {
+            throw new Error(outcomes.find(o => !o.ok)?.error || 'Connectivity test failed.');
+        }
+        messages.push(assistantMessage, ...toolMessages);
+    }
     return Date.now() - started;
 }
 

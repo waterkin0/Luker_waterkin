@@ -27,6 +27,7 @@ import { ENGINE_META_ENTRY, ENGINE_DUMP_ENTRY } from './storage/engine-backup-en
 import { classifyBackupDirEntry } from './storage/migration/selection-mapping.js';
 import { getInitialSeenVersionFields } from './whats-new.js';
 import { appendExtensionDirectoryToArchive } from './git/safe-git-archive.js';
+import { isStagingEntryName } from './sync/staging.js';
 
 export const KEY_PREFIX = 'user:';
 const AVATAR_PREFIX = 'avatar:';
@@ -1487,7 +1488,7 @@ function collectMatchingDirectoryFiles(rootDirectory, match) {
     const walk = (currentDir, relPrefix) => {
         const entries = fs.readdirSync(currentDir, { withFileTypes: true });
         for (const entry of entries) {
-            if (entry.isSymbolicLink()) {
+            if (entry.isSymbolicLink() || isStagingEntryName(entry.name)) {
                 continue;
             }
             const fullPath = path.join(currentDir, entry.name);
@@ -1548,15 +1549,30 @@ export async function createBackupArchive(handle, response, selectionInput = und
     console.info('Backup requested for', handle, selection);
     const archive = archiver('zip');
 
+    const onResponseClose = () => {
+        if (!response.writableFinished) {
+            archive.unpipe(response);
+            archive.destroy();
+        }
+    };
+
     archive.on('error', function (err) {
-        response.status(500).send({ error: err.message });
+        response.off?.('close', onResponseClose);
+        if (!response.headersSent) {
+            response.status(500).send({ error: err.message });
+        } else if (!response.destroyed && !response.writableEnded) {
+            response.destroy(err);
+        }
     });
 
     // Log archive size when the source stream has been fully drained.
     // Do not force-close the HTTP response here; the pipe lifecycle handles it.
     archive.on('end', function () {
+        response.off?.('close', onResponseClose);
         console.info(`Archive wrote ${archive.pointer()} bytes`);
     });
+
+    response.once?.('close', onResponseClose);
 
     const timestamp = generateTimestamp();
 
@@ -1624,9 +1640,10 @@ export async function createBackupArchive(handle, response, selectionInput = und
         if (extensionDirectories.has(path.resolve(directoryPath))) {
             appendExtensionDirectoryToArchive(archive, directoryPath, archivePath);
         } else {
-            archive.directory(directoryPath, archivePath, (entry) => (
-                hasGitMetadataSegment(entry.name) ? false : entry
-            ));
+            archive.directory(directoryPath, archivePath, (entry) => {
+                const segments = String(entry.name || '').split(/[\\/]+/);
+                return (hasGitMetadataSegment(entry.name) || segments.some(isStagingEntryName)) ? false : entry;
+            });
         }
     }
 

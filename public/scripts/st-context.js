@@ -157,6 +157,21 @@ import {
 } from './character/post-replace-actions.js';
 import { decodeCardBoundOptionValue } from './lib/preset-ref-codec.js';
 import {
+    BUILTIN_PRESET_IDS,
+    BUILTIN_PRESET_REFS,
+    CURRENT_PRESET_SENTINEL,
+    copyBuiltinPresetToLibrary,
+    ensureBuiltinPresetLoaded,
+    getBuiltinPresetMeta,
+    getBuiltinPresetSync,
+    isAnyBuiltinPresetRefSyntax,
+    isBuiltinPresetRef,
+    isCurrentPresetSentinel,
+    listBuiltinPresetMetas,
+    loadBuiltinPreset,
+    resolvePluginPresetRef,
+} from './lib/builtin-presets.js';
+import {
     STATE_ERROR_REASONS,
     CONFLICT_CODES,
     STATE_HINT_MAX_LENGTH,
@@ -210,6 +225,7 @@ import { createFloorState } from './floor-state.js';
 import { generateTask, generateTaskStream, GenerateTaskError, resolveOpenAiStreamFlag } from './generate-task.js';
 
 let substituteCapturedMacrosImpl = null;
+let taskPromptContextLoader = null;
 
 function substituteCapturedMacros(content, snapshot, options) {
     if (typeof substituteCapturedMacrosImpl !== 'function') {
@@ -218,12 +234,25 @@ function substituteCapturedMacros(content, snapshot, options) {
     return substituteCapturedMacrosImpl(content, snapshot, options);
 }
 
+async function loadTaskPromptContextModule() {
+    if (!taskPromptContextLoader) {
+        // Load sequentially because task-prompt-context.js statically imports macros/snapshot.js;
+        // concurrent dynamic imports can race module linking on the shared dependency.
+        taskPromptContextLoader = (async () => {
+            const taskCtxMod = await import('./task-prompt-context.js');
+            const snapshotMod = await import('./macros/snapshot.js');
+            substituteCapturedMacrosImpl = snapshotMod.substituteCapturedMacros;
+            return taskCtxMod;
+        })().catch((error) => {
+            taskPromptContextLoader = null;
+            throw error;
+        });
+    }
+    return await taskPromptContextLoader;
+}
+
 async function captureTaskPromptContext(options) {
-    const [taskCtxMod, snapshotMod] = await Promise.all([
-        import('./task-prompt-context.js'),
-        import('./macros/snapshot.js'),
-    ]);
-    substituteCapturedMacrosImpl = snapshotMod.substituteCapturedMacros;
+    const taskCtxMod = await loadTaskPromptContextModule();
     return await taskCtxMod.captureTaskPromptContext(options);
 }
 import { createMessageEditorHandle, TakeoverError } from './message-takeover.js';
@@ -319,6 +348,25 @@ const ACTIVITY_GUARD_API = Object.freeze({
     subscribe: subscribeActivityGuard,
 });
 
+const BUILTIN_PRESETS_API = Object.freeze({
+    IDS: BUILTIN_PRESET_IDS,
+    REFS: BUILTIN_PRESET_REFS,
+    CURRENT_PRESET_SENTINEL,
+    list: listBuiltinPresetMetas,
+    getMeta: getBuiltinPresetMeta,
+    isBuiltinRef: isBuiltinPresetRef,
+    isCurrentPresetSentinel,
+    resolvePluginPreset: resolvePluginPresetRef,
+    load: loadBuiltinPreset,
+    getSync: getBuiltinPresetSync,
+    ensureLoaded: ensureBuiltinPresetLoaded,
+    copyToLibrary: (refOrId, targetName, opts = {}) => copyBuiltinPresetToLibrary(
+        refOrId,
+        targetName,
+        { context: getContext(), ...(opts && typeof opts === 'object' ? opts : {}) },
+    ),
+});
+
 function safeClone(value, fallback = {}) {
     try {
         return structuredClone(value);
@@ -351,14 +399,26 @@ function isPresetAvailable(manager, presetName) {
 
 function getPresetSnapshot(apiId, presetName = '', { strict = false } = {}) {
     const api = normalizePresetApi(apiId);
+    const effectiveInputName = isCurrentPresetSentinel(presetName) ? '' : String(presetName ?? '').trim();
+    if (api === 'openai' && isAnyBuiltinPresetRefSyntax(effectiveInputName)) {
+        const builtinSettings = getBuiltinPresetSync(effectiveInputName);
+        if (!isPlainObject(builtinSettings)) {
+            throw new Error(`Built-in preset "${effectiveInputName}" is not loaded.`);
+        }
+        return {
+            apiId: api,
+            name: effectiveInputName,
+            settings: JSON.parse(JSON.stringify(builtinSettings)),
+        };
+    }
     const manager = getPresetManager(api);
     const selectedName = manager?.getSelectedPresetName?.() || '';
-    const requestedName = findCanonicalNameInList(manager?.getAllPresets?.() || [], presetName) || String(presetName || '').trim();
+    const requestedName = findCanonicalNameInList(manager?.getAllPresets?.() || [], effectiveInputName) || effectiveInputName;
     const targetName = requestedName || String(selectedName || '');
     if (strict) {
         if (!manager) throw new Error(`Prompt preset manager "${api}" is not initialized.`);
-        if (presetName && !isPresetAvailable(manager, requestedName)) {
-            throw new Error(`Prompt preset "${presetName}" was not found for "${api}".`);
+        if (effectiveInputName && !isPresetAvailable(manager, requestedName)) {
+            throw new Error(`Prompt preset "${effectiveInputName}" was not found for "${api}".`);
         }
         const settings = requestedName
             ? manager.getStoredPreset(requestedName)
@@ -478,6 +538,33 @@ function buildPresetBodySnapshot(collection, name, body, source, { stored = true
         selected,
         stored,
     };
+}
+
+function listPresetGroups(collection = '') {
+    const normalizedCollection = normalizePresetApi(collection);
+    const raw = power_user?.preset_groups?.[normalizedCollection];
+    if (!Array.isArray(raw)) {
+        return [];
+    }
+    const out = [];
+    for (const group of raw) {
+        if (!group || typeof group !== 'object') {
+            continue;
+        }
+        const id = typeof group.id === 'string' ? group.id.trim() : '';
+        const name = typeof group.name === 'string' ? group.name.trim() : '';
+        if (!id || !name) {
+            continue;
+        }
+        const parentId = typeof group.parentId === 'string' && group.parentId.trim().length > 0
+            ? group.parentId.trim()
+            : null;
+        const presets = Array.isArray(group.presets)
+            ? group.presets.map((p) => String(p ?? '').trim()).filter(Boolean)
+            : [];
+        out.push({ id, name, parentId, presets });
+    }
+    return out;
 }
 
 function listPresetRefs(collection = '') {
@@ -976,7 +1063,9 @@ function getActivePromptPresetEnvelope({
     capturedContext = null,
 } = {}) {
     const completionApi = normalizePresetApi(api);
-    const requestedCompletionPreset = String(promptPresetName || completionPresetName || '').trim();
+    const requestedCompletionPreset = isCurrentPresetSentinel(promptPresetName)
+        ? ''
+        : String(promptPresetName || (isCurrentPresetSentinel(completionPresetName) ? '' : completionPresetName) || '').trim();
     const snapshotOptions = { strict: Boolean(capturedContext) };
     const completionPreset = getPresetSnapshot(completionApi, requestedCompletionPreset, snapshotOptions);
     const contextPreset = getPresetSnapshot('context', contextPresetName, snapshotOptions);
@@ -1949,6 +2038,27 @@ function buildGenerateTaskSenders() {
     };
 }
 
+function buildOpenAIContextNamespace() {
+    const namespace = {
+        get proxies() { return proxies; },
+        ZAI_ENDPOINT,
+        stripPresetConnectionFields: stripOpenAIConnectionFieldsFromPreset,
+        savePreset: saveOpenAIPreset,
+        applyByName: applyPresetByName,
+        hasUnsavedChanges: hasUnsavedOpenAIPresetChanges,
+        get settingNames() { return openai_setting_names; },
+        get promptManager() { return promptManager; },
+    };
+    // Keep `settings` non-enumerable so generic context enumeration or
+    // serialization does not walk lazy-hydrated OpenAI preset slots.
+    Object.defineProperty(namespace, 'settings', {
+        get() { return openai_settings; },
+        enumerable: false,
+        configurable: true,
+    });
+    return namespace;
+}
+
 export function getContext() {
     return {
         accountStorage,
@@ -2090,7 +2200,9 @@ export function getContext() {
             return mod.readFloorStateSnapshot(opts);
         },
         presets: {
+            builtins: BUILTIN_PRESETS_API,
             list: listPresetRefs,
+            getGroups: listPresetGroups,
             listDocuments: listPresetDocuments,
             readDocument: readPresetDocument,
             resolve: normalizePresetRef,
@@ -2436,17 +2548,7 @@ export function getContext() {
             const mod = await import('./request-inspector.js');
             return mod.openRequestInspector(requestId);
         },
-        openai: {
-            get proxies() { return proxies; },
-            ZAI_ENDPOINT,
-            stripPresetConnectionFields: stripOpenAIConnectionFieldsFromPreset,
-            savePreset: saveOpenAIPreset,
-            applyByName: applyPresetByName,
-            hasUnsavedChanges: hasUnsavedOpenAIPresetChanges,
-            get settings() { return openai_settings; },
-            get settingNames() { return openai_setting_names; },
-            get promptManager() { return promptManager; },
-        },
+        openai: buildOpenAIContextNamespace(),
         textCompletion: {
             types: textgen_types,
         },

@@ -116,6 +116,10 @@ import {
     notifyMessageProgressStart,
     clearMessageProgressNotification,
     ensureAllContextPresetsHydrated,
+    getNotificationEnvironment,
+    ensureMessageNotificationPermission,
+    applyMessageNotificationPreference,
+    applyMobileKeepAliveChoice,
 } from './scripts/power-user.js';
 
 import {
@@ -305,14 +309,17 @@ import { getCurrentLocale, initLocales, t, translate } from './scripts/i18n.js';
 import { setToastTranslator } from './scripts/luker-toast.js';
 import { hasUnloadGuard } from './scripts/activity-guard.js';
 import { createBeforeUnloadCoordinator } from './scripts/lib/before-unload-coordinator.js';
-import { createChatTransitionCoordinator } from './scripts/lib/chat-transition-coordinator.js';
+import {
+    createChatTransitionCoordinator,
+    loadSoloCharacterAndChat,
+} from './scripts/lib/chat-transition-coordinator.js';
 import {
     characterDataPatchOperations,
     planCharacterFormEdit,
     resolveCharacterFormEditTarget,
 } from './scripts/lib/character-form-edit.js';
 import { normalizeGenerateRawArgs } from './scripts/lib/request-activity-lease.js';
-import { getFriendlyTokenizerName, getTokenCount, getTokenCountAsync, initTokenizers, saveTokenCacheDebounced, flushTokenCacheSave } from './scripts/tokenizers.js';
+import { getFriendlyTokenizerName, getTokenCount, getTokenCountAsync, getTokenCountsAsync, initTokenizers, saveTokenCacheDebounced, flushTokenCacheSave } from './scripts/tokenizers.js';
 import { consumeLastUsage } from './scripts/last-usage.js';
 import {
     user_avatar,
@@ -370,6 +377,7 @@ import { initServerHistory } from './scripts/server-history.js';
 import { initSettingsSearch } from './scripts/setting-search.js';
 import { initBulkEdit } from './scripts/bulk-edit.js';
 import { getContext } from './scripts/st-context.js';
+import { openImpersonateSettingsPopup, runIsolatedImpersonate } from './scripts/impersonate.js';
 // Publish `globalThis.lukerContext = getContext()` for third-party plugins
 // that consume ctx off the global.  Must import AFTER st-context.js so
 // getContext() returns a fully-populated object (character.presets et al).
@@ -384,6 +392,16 @@ import { getSystemMessageByType, initSystemMessages, SAFETY_CHAT, sendSystemMess
 import { initAnnouncements, whenCriticalAnnouncementsDone } from './scripts/announcements.js';
 import { initWhatsNew } from './scripts/whats-new.js';
 import { createUpdateCenterController } from './scripts/update-center.js';
+import { createSettingsOnboardingController } from './scripts/settings-onboarding.js';
+import {
+    getAvailableWebModes,
+    getKeepAlivePlatform,
+    hasNativeKeepAliveBridge,
+    isKeepAliveSupported,
+    primePipKeepAlive,
+    releasePipKeepAlive,
+    setKeepAliveMode,
+} from './scripts/luker-keep-alive.js';
 import { formatLukerDisplayVersion } from './scripts/util/version-display.js';
 import { event_types, eventSource } from './scripts/events.js';
 import {
@@ -410,12 +428,12 @@ import { MacroEngine } from './scripts/macros/engine/MacroEngine.js';
 import { addChatBackupsBrowser } from './scripts/chat-backups.js';
 import { onboardingExperimentalMacroEngine } from './scripts/macros/engine/MacroDiagnostics.js';
 import { showUndoToast } from './scripts/undo-toast.js';
-import { setRequestCompressionConfig } from './scripts/request-compression.js';
+import { compressRequest, setRequestCompressionConfig } from './scripts/request-compression.js';
 import { canJumpToSwipeForMessage, canOpenSwipePickerForMessage, initSwipePicker } from './scripts/swipe-picker.js';
 import { bootSelfProfilerFromStorage } from './scripts/self-profiler.js';
 import { createLukerDelivery, installFetchProxy, installFetchProxyForAllIframes, installLifecycleHooks, onLukerResponseMeta } from './scripts/ws-delivery.js';
 import { createGenerationMetaTracker } from './scripts/lib/response-meta-subscription.js';
-import { createSettingsSaveCoordinator, persistFirstRunCompletion } from './scripts/lib/settings-save-coordinator.js';
+import { createSettingsSaveCoordinator, createSettingsSnapshotStore, persistFirstRunCompletion } from './scripts/lib/settings-save-coordinator.js';
 import { activePresetApiId, loadSettingsEnvelope } from './scripts/settings-resource-read.js';
 import { PRESET_API_IDS, listPresetDocuments, loadPresetResources, readPresetDocument } from './scripts/named-resource-read.js';
 import { initWorkbench } from './scripts/workbench/index.js';
@@ -1539,6 +1557,23 @@ const updateCenter = createUpdateCenterController({
     translate,
 });
 
+const settingsOnboarding = createSettingsOnboardingController({
+    getPowerUser: () => power_user,
+    getNotificationEnvironment,
+    ensureMessageNotificationPermission,
+    applyMessageNotificationPreference,
+    applyMobileKeepAliveChoice,
+    isMobile,
+    hasNativeKeepAliveBridge,
+    isKeepAliveSupported,
+    getKeepAlivePlatform,
+    getAvailableWebModes,
+    primePipKeepAlive,
+    releasePipKeepAlive,
+    setKeepAliveMode,
+    translate,
+});
+
 async function getClientVersion() {
     try {
         const response = await fetch('/version');
@@ -1667,7 +1702,7 @@ let this_edit_mes_id = undefined;
 
 //settings
 export let settings;
-let settingsSnapshotCache = null;
+const settingsSnapshotStore = createSettingsSnapshotStore();
 let settingsSaveBlockedForImport = false;
 let forceAsyncDiffForNextSettingsSave = false;
 let forceAsyncDiffForNextSettingsSaveTimer = null;
@@ -1930,6 +1965,7 @@ async function firstLoadInit() {
     showLoader();
     const clientVersionPromise = getClientVersion();
     const bootstrapPromise = fetchBootstrapSnapshot();
+    const settingsBootstrapPublication = settingsReadPublication;
     const settingsPayloadPromise = loadSettingsEnvelopeOnFreshSnapshot({ bootstrap: true }).then(
         value => ({ ok: true, value }),
         error => ({ ok: false, error }),
@@ -1977,7 +2013,11 @@ async function firstLoadInit() {
         toastr.error(t`Failed to load settings resources.`, t`Error`, { timeOut: 0, extendedTimeOut: 0, preventDuplicates: true });
         throw error;
     }
-    await getSettings({ bootstrap: true, payload: settingsPayload });
+    await getSettings({
+        bootstrap: true,
+        payload: settingsPayload,
+        snapshotBaseline: settingsBootstrapPublication === settingsReadPublication && !settingsSaveCoordinator.getInFlightPromise(),
+    });
     userControlsReady = true;
     syncUpdateCenterControls();
     console.debug('[init] getSettings done');
@@ -2104,11 +2144,19 @@ async function firstLoadInit() {
                     translate,
                     waitForAnnouncements: whenCriticalAnnouncementsDone,
                 });
-                void updateCenter.runStartupCheck({
+                const updateCheckPromise = updateCenter.runStartupCheck({
                     waitForPrerequisites: async () => {
                         await whenFirstRunOnboardingDone();
                         await whenCriticalAnnouncementsDone();
                         await whatsNewPromise;
+                    },
+                });
+                void settingsOnboarding.runStartupOnboarding({
+                    waitForPrerequisites: async () => {
+                        await whenFirstRunOnboardingDone();
+                        await whenCriticalAnnouncementsDone();
+                        await whatsNewPromise;
+                        await updateCheckPromise;
                     },
                 });
             },
@@ -2651,7 +2699,7 @@ export async function getOneCharacter(avatarUrl, { preserveChat = false } = {}) 
         // every caller treats this as a best-effort in-place refresh, and a
         // later full getCharacters() reload heals the slot.
         console.warn(`Failed to refresh character ${avatarUrl}; keeping current data`, error);
-        return;
+        return false;
     }
 
     getData.name = DOMPurify.sanitize(getCharacterName(getData));
@@ -2676,8 +2724,10 @@ export async function getOneCharacter(avatarUrl, { preserveChat = false } = {}) 
             getData.chat = existingChat;
         }
         characters[indexOf] = getData;
+        return true;
     } else {
         console.warn(`Character ${avatarUrl} not found in the list; skip in-place refresh.`);
+        return false;
     }
 }
 
@@ -2733,7 +2783,7 @@ function sanitizeDefaultChatPrefix(rawName) {
     return cleaned || neutralCharacterName;
 }
 
-export async function getCharacters() {
+export async function getCharacters({ selectActiveCharacter = true } = {}) {
     const primedCharacterPayload = primedCharacters;
     primedCharacters = null;
 
@@ -2797,7 +2847,9 @@ export async function getCharacters() {
             const newCharacterId = characters.findIndex(x => x.avatar === previousAvatar);
             if (newCharacterId >= 0) {
                 setCharacterId(newCharacterId);
-                await selectCharacterById(newCharacterId, { switchMenu: false });
+                if (selectActiveCharacter) {
+                    await selectCharacterById(newCharacterId, { switchMenu: false });
+                }
             } else {
                 await Popup.show.text(t`ERROR: The active character is no longer available.`, t`The page will be refreshed to prevent data loss. Press "OK" to continue.`);
                 return location.reload();
@@ -3499,6 +3551,7 @@ export async function deleteLastMessage() {
     await settleMessageDeleted(chat.length);
     await eventSource.emit(event_types.MESSAGE_DELETED, chat.length, {
         kind: 'delete',
+        deletedFromIndex: chat.length,
         deletedPlayableSeqFrom: deletedPlayableSeq,
         deletedPlayableSeqTo: deletedPlayableSeq,
         deletedAssistantSeqFrom: deletedAssistantSeq,
@@ -3872,6 +3925,7 @@ export async function deleteMessage(id, swipeDeletionIndex = undefined, askConfi
     await settleMessageDeleted(firstMessageId);
     await eventSource.emit(event_types.MESSAGE_DELETED, chat.length, {
         kind: 'delete',
+        deletedFromIndex: firstMessageId,
         deletedPlayableSeqFrom: deletedPlayableCount > 0 ? deletedPlayablePrefix + 1 : null,
         deletedPlayableSeqTo: deletedPlayableCount > 0 ? deletedPlayablePrefix + deletedPlayableCount : null,
         deletedAssistantSeqFrom: deletedAssistantCount > 0 ? deletedAssistantPrefix + 1 : null,
@@ -6486,7 +6540,7 @@ function showStopButton(generationType = '') {
 function hideStopButton() {
     // prevent NOOP, because hideStopButton() gets called multiple times
     if ($('#mes_stop').css('display') !== 'none') {
-        if (activeGenerationTypeForStopButton && activeGenerationTypeForStopButton !== 'quiet') {
+        if (activeGenerationTypeForStopButton && activeGenerationTypeForStopButton !== 'quiet' && activeGenerationTypeForStopButton !== 'impersonate') {
             consumeEphemeralScriptInjectsForMainGeneration();
         }
         activeGenerationTypeForStopButton = '';
@@ -6631,21 +6685,16 @@ class StreamingProcessor {
 
         let messageId = -1;
 
-        if (this.type == 'impersonate') {
-            this.sendTextarea.value = '';
-            this.sendTextarea.dispatchEvent(new Event('input', { bubbles: true }));
-        } else {
-            await saveReply({ type: this.type, getMessage: text, fromStreaming: true });
-            if (this.isStaleEpoch()) {
-                return -1;
-            }
-            messageId = chat.length - 1;
-            await this.#checkDomElements(messageId, continueOnReasoning);
-            if (this.isStaleEpoch()) {
-                return -1;
-            }
-            this.markUIGenStarted();
+        await saveReply({ type: this.type, getMessage: text, fromStreaming: true });
+        if (this.isStaleEpoch()) {
+            return -1;
         }
+        messageId = chat.length - 1;
+        await this.#checkDomElements(messageId, continueOnReasoning);
+        if (this.isStaleEpoch()) {
+            return -1;
+        }
+        this.markUIGenStarted();
         hideSwipeButtons({ hideCounters: true });
         scrollChatToBottom({ waitForFrame: true });
         return messageId;
@@ -6655,10 +6704,9 @@ class StreamingProcessor {
         if (this.isStaleEpoch()) {
             return;
         }
-        const isImpersonate = this.type == 'impersonate';
         const isContinue = this.type == 'continue';
 
-        if (!isImpersonate && !isContinue && Array.isArray(this.swipes) && this.swipes.length > 0) {
+        if (!isContinue && Array.isArray(this.swipes) && this.swipes.length > 0) {
             for (let i = 0; i < this.swipes.length; i++) {
                 this.swipes[i] = cleanUpMessage({
                     getMessage: this.swipes[i],
@@ -6672,7 +6720,7 @@ class StreamingProcessor {
 
         let processedText = cleanUpMessage({
             getMessage: text,
-            isImpersonate: isImpersonate,
+            isImpersonate: false,
             isContinue: isContinue,
             displayIncompleteSentences: !isFinal,
             stoppingStrings: this.stoppingStrings,
@@ -6686,82 +6734,74 @@ class StreamingProcessor {
             }
         }
 
-        if (isImpersonate) {
-            if (this.isStaleEpoch()) {
-                return;
-            }
-            this.sendTextarea.value = processedText;
-            this.sendTextarea.dispatchEvent(new Event('input', { bubbles: true }));
-        } else {
-            if (!chat[messageId]) {
-                return;
-            }
-            const mesChanged = chat[messageId].mes !== processedText;
-            await this.#checkDomElements(messageId);
-            if (this.isStaleEpoch() || !chat[messageId]) {
-                return;
-            }
-            this.#updateMessageBlockVisibility();
-            const currentTime = new Date();
-            chat[messageId].mes = processedText;
-            chat[messageId].gen_started = this.timeStarted;
-            chat[messageId].gen_finished = currentTime;
-            if (!chat[messageId].extra) {
-                chat[messageId].extra = {};
-            }
-            chat[messageId].extra.time_to_first_token = this.timeToFirstToken;
-
-            // Update reasoning
-            await this.reasoningHandler.process(messageId, mesChanged, this.promptReasoning);
-            if (this.isStaleEpoch() || !chat[messageId]) {
-                return;
-            }
-            processedText = chat[messageId].mes;
-
-            // Token count update.
-            const tokenCountText = this.reasoningHandler.reasoning + processedText;
-            const currentTokenCount = isFinal && power_user.message_token_count_enabled ? await resolveAssistantTokenCount(tokenCountText) : 0;
-            if (this.isStaleEpoch() || !chat[messageId]) {
-                return;
-            }
-            if (currentTokenCount) {
-                chat[messageId].extra.token_count = currentTokenCount;
-                if (this.messageTokenCounterDom instanceof HTMLElement) {
-                    this.messageTokenCounterDom.textContent = `${currentTokenCount}t`;
-                }
-            }
-
-            if ((this.type == 'swipe' || this.type === 'continue') && Array.isArray(chat[messageId].swipes)) {
-                chat[messageId].swipes[chat[messageId].swipe_id] = processedText;
-                chat[messageId].swipe_info[chat[messageId].swipe_id] = {
-                    'send_date': chat[messageId].send_date,
-                    'gen_started': chat[messageId].gen_started,
-                    'gen_finished': chat[messageId].gen_finished,
-                    'extra': structuredClone(chat[messageId].extra),
-                };
-            }
-
-            const formattedText = messageFormatting(
-                processedText,
-                chat[messageId].name,
-                chat[messageId].is_system,
-                chat[messageId].is_user,
-                messageId,
-                {},
-                false,
-            );
-            if (this.messageTextDom instanceof HTMLElement) {
-                setMessageContent(this.messageTextDom, formattedText, power_user.stream_fade_in ? applyStreamFadeIn : undefined);
-            }
-
-            const timePassed = formatGenerationTimer(this.timeStarted, currentTime, currentTokenCount, this.reasoningHandler.getDuration(), this.timeToFirstToken);
-            if (this.messageTimerDom instanceof HTMLElement) {
-                this.messageTimerDom.textContent = timePassed.timerValue;
-                this.messageTimerDom.title = timePassed.timerTitle;
-            }
-
-            this.setFirstSwipe(messageId);
+        if (!chat[messageId]) {
+            return;
         }
+        const mesChanged = chat[messageId].mes !== processedText;
+        await this.#checkDomElements(messageId);
+        if (this.isStaleEpoch() || !chat[messageId]) {
+            return;
+        }
+        this.#updateMessageBlockVisibility();
+        const currentTime = new Date();
+        chat[messageId].mes = processedText;
+        chat[messageId].gen_started = this.timeStarted;
+        chat[messageId].gen_finished = currentTime;
+        if (!chat[messageId].extra) {
+            chat[messageId].extra = {};
+        }
+        chat[messageId].extra.time_to_first_token = this.timeToFirstToken;
+
+        // Update reasoning
+        await this.reasoningHandler.process(messageId, mesChanged, this.promptReasoning);
+        if (this.isStaleEpoch() || !chat[messageId]) {
+            return;
+        }
+        processedText = chat[messageId].mes;
+
+        // Token count update.
+        const tokenCountText = this.reasoningHandler.reasoning + processedText;
+        const currentTokenCount = isFinal && power_user.message_token_count_enabled ? await resolveAssistantTokenCount(tokenCountText) : 0;
+        if (this.isStaleEpoch() || !chat[messageId]) {
+            return;
+        }
+        if (currentTokenCount) {
+            chat[messageId].extra.token_count = currentTokenCount;
+            if (this.messageTokenCounterDom instanceof HTMLElement) {
+                this.messageTokenCounterDom.textContent = `${currentTokenCount}t`;
+            }
+        }
+
+        if ((this.type == 'swipe' || this.type === 'continue') && Array.isArray(chat[messageId].swipes)) {
+            chat[messageId].swipes[chat[messageId].swipe_id] = processedText;
+            chat[messageId].swipe_info[chat[messageId].swipe_id] = {
+                'send_date': chat[messageId].send_date,
+                'gen_started': chat[messageId].gen_started,
+                'gen_finished': chat[messageId].gen_finished,
+                'extra': structuredClone(chat[messageId].extra),
+            };
+        }
+
+        const formattedText = messageFormatting(
+            processedText,
+            chat[messageId].name,
+            chat[messageId].is_system,
+            chat[messageId].is_user,
+            messageId,
+            {},
+            false,
+        );
+        if (this.messageTextDom instanceof HTMLElement) {
+            setMessageContent(this.messageTextDom, formattedText, power_user.stream_fade_in ? applyStreamFadeIn : undefined);
+        }
+
+        const timePassed = formatGenerationTimer(this.timeStarted, currentTime, currentTokenCount, this.reasoningHandler.getDuration(), this.timeToFirstToken);
+        if (this.messageTimerDom instanceof HTMLElement) {
+            this.messageTimerDom.textContent = timePassed.timerValue;
+            this.messageTimerDom.title = timePassed.timerTitle;
+        }
+
+        this.setFirstSwipe(messageId);
 
         if (!scrollLock && !this.isStaleEpoch()) {
             scrollChatToBottom({ waitForFrame: true });
@@ -6905,27 +6945,23 @@ class StreamingProcessor {
             this.markUIGenStopped();
         }
 
-        if (this.type !== 'impersonate') {
-            extractMessageById(this.messageId);
-            // deferEmit lets the streaming-finish path persist BEFORE notifying
-            // extensions, so a MESSAGE_RECEIVED listener calling saveChatConditional
-            // doesn't double-write the same message and produce a snapshot phantom
-            // via BE content-dedup. The tool-call caller at line 8532 doesn't
-            // defer because its emit ordering interacts with shouldStopGeneration
-            // — the snapshot self-heal in commit 6c99b32d0 covers that path.
-            //
-            // suppressEmit hard-skips these emits entirely; used by the
-            // auto-continue-on-truncated chain to hide intermediate rounds
-            // from extensions (they only see the merged final message).
-            if (!deferEmit && !suppressEmit) {
-                await eventSource.emit(event_types.MESSAGE_RECEIVED, this.messageId, this.type);
-                if (this.isStaleEpoch()) {
-                    return;
-                }
-                await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, this.messageId, this.type);
+        extractMessageById(this.messageId);
+        // deferEmit lets the streaming-finish path persist BEFORE notifying
+        // extensions, so a MESSAGE_RECEIVED listener calling saveChatConditional
+        // doesn't double-write the same message and produce a snapshot phantom
+        // via BE content-dedup. The tool-call caller at line 8532 doesn't
+        // defer because its emit ordering interacts with shouldStopGeneration
+        // — the snapshot self-heal in commit 6c99b32d0 covers that path.
+        //
+        // suppressEmit hard-skips these emits entirely; used by the
+        // auto-continue-on-truncated chain to hide intermediate rounds
+        // from extensions (they only see the merged final message).
+        if (!deferEmit && !suppressEmit) {
+            await eventSource.emit(event_types.MESSAGE_RECEIVED, this.messageId, this.type);
+            if (this.isStaleEpoch()) {
+                return;
             }
-        } else if (!suppressEmit) {
-            await eventSource.emit(event_types.IMPERSONATE_READY, text);
+            await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, this.messageId, this.type);
         }
 
         if (!deferEmit && !this.isStaleEpoch()) {
@@ -6997,13 +7033,11 @@ class StreamingProcessor {
         }
 
         this.markUIGenStopped();
-        if (this.type !== 'impersonate') {
-            await eventSource.emit(event_types.MESSAGE_RECEIVED, this.messageId, this.type);
-            if (this.isStaleEpoch()) {
-                return;
-            }
-            await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, this.messageId, this.type);
+        await eventSource.emit(event_types.MESSAGE_RECEIVED, this.messageId, this.type);
+        if (this.isStaleEpoch()) {
+            return;
         }
+        await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, this.messageId, this.type);
         updateSwipeCounter(this.messageId);
 
         if (!this.isStaleEpoch()) {
@@ -7025,7 +7059,7 @@ class StreamingProcessor {
 
         this.markUIGenStopped();
 
-        const noEmitTypes = ['swipe', 'impersonate', 'continue'];
+        const noEmitTypes = ['swipe', 'continue'];
         if (!noEmitTypes.includes(this.type)) {
             eventSource.emit(event_types.MESSAGE_RECEIVED, this.messageId, this.type);
             eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, this.messageId, this.type);
@@ -7033,7 +7067,7 @@ class StreamingProcessor {
     }
 
     setFirstSwipe(messageId) {
-        if (this.type !== 'swipe' && this.type !== 'impersonate') {
+        if (this.type !== 'swipe') {
             if (Array.isArray(chat[messageId].swipes) && chat[messageId].swipes.length === 1 && chat[messageId].swipe_id === 0) {
                 chat[messageId].swipes[0] = chat[messageId].mes;
                 chat[messageId].swipe_info[0] = {
@@ -7082,9 +7116,8 @@ class StreamingProcessor {
 
         // Stopping strings are expensive to calculate, especially with macros enabled. To remove stopping strings
         // when streaming, we cache the result of getStoppingStrings instead of calling it once per token.
-        const isImpersonate = this.type == 'impersonate';
         const isContinue = this.type == 'continue';
-        this.stoppingStrings = getStoppingStrings(isImpersonate, isContinue, main_api);
+        this.stoppingStrings = getStoppingStrings(false, isContinue, main_api);
 
         try {
             const sw = new Stopwatch(1000 / power_user.streaming_fps);
@@ -7891,6 +7924,74 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
     // Re-sync before every generation so the final request body cannot drift from /inject state.
     processChatSlashCommands();
 
+    if (isImpersonate) {
+        if (dryRun) {
+            return Promise.resolve();
+        }
+
+        const pingResult = await pingServer();
+        if (isStaleEpoch()) {
+            return Promise.resolve();
+        }
+        if (!pingResult) {
+            unblockThisGeneration(type);
+            toastr.error(t`Verify that the server is running and accessible.`, t`ST Server cannot be reached`);
+            notifyMessageFailure(t`Server cannot be reached.`, String(name2 || ''));
+            throw new Error('Server unreachable');
+        }
+
+        const hasExplicitApiPreset = Boolean(String(power_user.impersonate?.api_preset || '').trim());
+        const hasImpersonateConnection = hasExplicitApiPreset
+            || main_api !== 'openai'
+            || online_status !== 'no_connection';
+        if (!hasImpersonateConnection) {
+            unblockThisGeneration(type);
+            return Promise.resolve();
+        }
+
+        if (!sharesInFlightController) {
+            is_send_press = true;
+            hideSwipeButtons();
+            deactivateSendButtons();
+            showStopButton('impersonate');
+        }
+
+        try {
+            return await runIsolatedImpersonate({
+                context: getContext(),
+                quietPrompt: quiet_prompt || '',
+                signal: generationAbortController.signal,
+                genEpoch,
+                getChatTransitionEpoch,
+                mainApi: main_api,
+                oaiSettings: oai_settings,
+                openAiRuntime: {
+                    oai_settings,
+                    openai_settings,
+                    openai_setting_names,
+                },
+                powerUser: power_user,
+                cleanUpMessage,
+                getStoppingStrings,
+                getTokenCountAsync,
+                getTokenCountsAsync,
+                substituteParams,
+                getChatCompletionModel,
+                notifyError: (message) => toastr.error(message),
+                setTextareaValue: (value) => {
+                    $('#send_textarea').val(value)[0]?.dispatchEvent(new Event('input', { bubbles: true }));
+                },
+                emitImpersonateReady: async (text) => {
+                    await eventSource.emit(event_types.IMPERSONATE_READY, text);
+                },
+            });
+        } finally {
+            if (!isStaleEpoch() && (!abortController || abortController === generationAbortController)) {
+                unblockThisGeneration('impersonate');
+            }
+        }
+    }
+
     if (main_api == 'kobold' && kai_settings.streaming_kobold && !kai_flags.can_use_streaming) {
         toastr.error(t`Streaming is enabled, but the version of Kobold used does not support token streaming.`, undefined, { timeOut: 10000, preventDuplicates: true });
         unblockThisGeneration(type);
@@ -7977,7 +8078,7 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
     const lastMessage = chat[chat.length - 1];
 
     let textareaText;
-    if (type !== 'regenerate' && type !== 'swipe' && type !== 'quiet' && !isImpersonate && !dryRun && !depth) {
+    if (type !== 'regenerate' && type !== 'swipe' && type !== 'quiet' && !dryRun && !depth) {
         is_send_press = true;
         if (typeof pendingUserInputText === 'string') {
             textareaText = pendingUserInputText;
@@ -7990,7 +8091,7 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
         textareaText = '';
         if (chat.length && lastMessage.is_user) {
             //do nothing? why does this check exist?
-        } else if (type !== 'quiet' && type !== 'swipe' && !isImpersonate && !dryRun && !depth && chat.length) {
+        } else if (type !== 'quiet' && type !== 'swipe' && !dryRun && !depth && chat.length) {
             deleteItemizedPromptForMessage(chat.length - 1);
             const deletedMessage = chat[chat.length - 1];
             const deletedPlayableSeq = deletedMessage && !deletedMessage.is_system
@@ -8009,6 +8110,7 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
             await settleMessageDeleted(chat.length);
             await eventSource.emit(event_types.MESSAGE_DELETED, chat.length, {
                 kind: 'delete',
+                deletedFromIndex: chat.length,
                 deletedPlayableSeqFrom: deletedPlayableSeq,
                 deletedPlayableSeqTo: deletedPlayableSeq,
                 deletedAssistantSeqFrom: deletedAssistantSeq,
@@ -8043,7 +8145,6 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
     const noAttachTypes = [
         'regenerate',
         'swipe',
-        'impersonate',
         'quiet',
         'continue',
     ];
@@ -8315,7 +8416,7 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
         type,
         dryRun,
         isContinue,
-        isImpersonate,
+        isImpersonate: false,
         coreChat,
         maxContext: this_max_context,
     };
@@ -8331,10 +8432,6 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
 
     if ((promptBias && !isUserPromptBias) || power_user.always_force_name2 || main_api == 'novel') {
         force_name2 = true;
-    }
-
-    if (isImpersonate) {
-        force_name2 = false;
     }
 
     let mesExamplesArray = parseMesExamples(mesExamples, isInstruct);
@@ -8688,7 +8785,7 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
             chat2[i] = formatMessageHistoryItem(coreChat[j], isInstruct, force_output_sequence.FIRST);
         }
 
-        if (lastUserMessageIndex >= 0 && j === lastUserMessageIndex && isInstruct && !isImpersonate) {
+        if (lastUserMessageIndex >= 0 && j === lastUserMessageIndex && isInstruct) {
             // Reformat with the last input sequence (if any)
             chat2[i] = formatMessageHistoryItem(coreChat[j], isInstruct, force_output_sequence.LAST);
         }
@@ -8965,18 +9062,9 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
 
         // Get instruct mode line
         if (isInstruct && !isContinue) {
-            const name = (quiet_prompt && !quietToLoud && !isImpersonate) ? (quietName ?? 'System') : (isImpersonate ? name1 : name2);
+            const name = (quiet_prompt && !quietToLoud) ? (quietName ?? 'System') : name2;
             const isQuiet = quiet_prompt && type == 'quiet';
-            lastMesString += formatInstructModePrompt(name, isImpersonate, promptBias, name1, name2, isQuiet, quietToLoud);
-        }
-
-        // Get non-instruct impersonation line
-        if (!isInstruct && isImpersonate && !isContinue) {
-            const name = name1;
-            if (!lastMesString.endsWith('\n')) {
-                lastMesString += '\n';
-            }
-            lastMesString += name + ':';
+            lastMesString += formatInstructModePrompt(name, false, promptBias, name1, name2, isQuiet, quietToLoud);
         }
 
         // Add character's name
@@ -9073,7 +9161,7 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
 
         // Add prompt bias after everything else
         // Always run with continue
-        if (!isInstruct && !isImpersonate) {
+        if (!isInstruct) {
             if (promptBias.trim().length !== 0) {
                 finalMesSend[finalMesSend.length - 1].message +=
                     /\s/.test(finalMesSend[finalMesSend.length - 1].message.slice(-1))
@@ -9177,14 +9265,14 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
             break;
         case 'textgenerationwebui': {
             const cfgValues = useCfgPrompt ? { guidanceScale: cfgGuidanceScale, negativePrompt: await getCombinedPrompt(true) } : null;
-            generate_data = await getTextGenGenerationData(finalPrompt, maxLength, isImpersonate, isContinue, cfgValues, type);
+            generate_data = await getTextGenGenerationData(finalPrompt, maxLength, false, isContinue, cfgValues, type);
             break;
         }
         case 'novel': {
             const cfgValues = useCfgPrompt ? { guidanceScale: cfgGuidanceScale } : null;
             const presetSettings = peekPresetSlot(novelai_settings, novelai_setting_names[nai_settings.preset_settings_novel])
                 || await ensureNovelPresetHydrated(nai_settings.preset_settings_novel);
-            generate_data = getNovelGenerationData(finalPrompt, presetSettings, maxLength, isImpersonate, isContinue, cfgValues, type);
+            generate_data = getNovelGenerationData(finalPrompt, presetSettings, maxLength, false, isContinue, cfgValues, type);
             break;
         }
         case 'openai': {
@@ -9315,7 +9403,7 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
         // (see public/scripts/message-takeover.js); the kernel owns chat
         // mutation, redraw, persistence, and rollback. The plugin only
         // writes text/reasoning into the handle and calls commit/discard.
-        if (type !== 'quiet' && type !== 'impersonate') {
+        if (type !== 'quiet') {
             const dispatchEvent = {
                 type,
                 isContinue,
@@ -9364,7 +9452,7 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
                     type,
                     handle: dispatchEvent.takeoverHandle,
                     isContinue,
-                    isImpersonate,
+                    isImpersonate: false,
                     genEpoch,
                     myAbortController: abortController,
                     getAbortController: () => abortController,
@@ -9425,7 +9513,7 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
                 }
                 let messageChunk = cleanUpMessage({
                     getMessage: getMessage,
-                    isImpersonate: isImpersonate,
+                    isImpersonate: false,
                     isContinue: isContinue,
                     displayIncompleteSentences: false,
                 });
@@ -9497,12 +9585,11 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
 
                 if (isStreamFinished) {
                     const streamFinishReason = streamProcessor.finishReason ?? null;
-                    const willContinuePausedTurn = !isImpersonate
-                        && streamFinishReason === 'pause_turn'
+                    const willContinuePausedTurn = streamFinishReason === 'pause_turn'
                         && depth < ToolManager.RECURSE_LIMIT
                         && Array.isArray(streamProcessor.nativeContentBlocks)
                         && streamProcessor.nativeContentBlocks.length > 0;
-                    const willAutoContinue = willContinuePausedTurn || (!streamProcessor.showingToolCallPreview && shouldAutoContinueOnTruncated(streamFinishReason, isImpersonate));
+                    const willAutoContinue = willContinuePausedTurn || (!streamProcessor.showingToolCallPreview && shouldAutoContinueOnTruncated(streamFinishReason, false));
                     if (willAutoContinue) {
                         // Middle round of an auto-continue-on-truncated chain.
                         // Finalize DOM / chat[i].mes state locally but do NOT
@@ -9560,7 +9647,7 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
                         });
                     }
                     if (!streamProcessor.showingToolCallPreview) {
-                        triggerAutoContinue(messageChunk, isImpersonate);
+                        triggerAutoContinue(messageChunk, false);
                     }
                     return Object.defineProperties(new String(getMessage), {
                         'messageChunk': { value: messageChunk },
@@ -9641,7 +9728,7 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
 
         messageChunk = cleanUpMessage({
             getMessage: getMessage,
-            isImpersonate: isImpersonate,
+            isImpersonate: false,
             isContinue: isContinue,
             displayIncompleteSentences: false,
         });
@@ -9662,18 +9749,12 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
         const displayIncomplete = type === 'quiet' && !quietToLoud;
         getMessage = cleanUpMessage({
             getMessage: getMessage,
-            isImpersonate: isImpersonate,
+            isImpersonate: false,
             isContinue: isContinue,
             displayIncompleteSentences: displayIncomplete,
         });
 
-        if (isImpersonate) {
-            if (isStaleEpoch()) {
-                return;
-            }
-            $('#send_textarea').val(getMessage)[0].dispatchEvent(new Event('input', { bubbles: true }));
-            await eventSource.emit(event_types.IMPERSONATE_READY, getMessage);
-        } else if (type == 'quiet') {
+        if (type == 'quiet') {
             if (!isStaleEpoch()) {
                 unblockThisGeneration(type);
             }
@@ -9685,12 +9766,11 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
             // observe one MESSAGE_RECEIVED / CHARACTER_MESSAGE_RENDERED for
             // the merged final message, not one per intermediate round.
             const nonStreamFinishReason = data?.choices?.[0]?.finish_reason ?? null;
-            const willContinuePausedTurn = !isImpersonate
-                && nonStreamFinishReason === 'pause_turn'
+            const willContinuePausedTurn = nonStreamFinishReason === 'pause_turn'
                 && depth < ToolManager.RECURSE_LIMIT
                 && Array.isArray(nativeContentBlocks)
                 && nativeContentBlocks.length > 0;
-            const willAutoContinue = willContinuePausedTurn || shouldAutoContinueOnTruncated(nonStreamFinishReason, isImpersonate);
+            const willAutoContinue = willContinuePausedTurn || shouldAutoContinueOnTruncated(nonStreamFinishReason, false);
             // Same contract as the streaming stamp: a tool round with no
             // provider reason must not look like a legacy close.
             const stampedFinishReason = nonStreamFinishReason
@@ -9793,8 +9873,7 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
         // luker_generation_id is a protocol-layer ack/dedup token now — passed
         // as a separate request body field, never glued to chat[i].extra.
         const serverPersistedReply = isLastLukerReplyPersistedByServerForApi();
-        const canUseIncrementalAppend = !isImpersonate
-            && type === 'normal'
+        const canUseIncrementalAppend = type === 'normal'
             && chat.length > 0
             && !chat[chat.length - 1]?.is_user
             && !serverPersistedReply;
@@ -9830,7 +9909,7 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
             // saveReply branch (before persistence) so it can suppress emits +
             // skip persistence for chain-middle rounds. Only the length
             // heuristic runs here on the chain-final round.
-            triggerAutoContinue(messageChunk, isImpersonate);
+            triggerAutoContinue(messageChunk, false);
         }
 
         // Don't break the API chain that expects a single string in return
@@ -12212,16 +12291,18 @@ export async function renameCharacter(name = null, { silent = false, renameChats
  * the Replace / Update flow.
  *
  * @param {number|string} characterId Character array index.
- * @param {string} newValue New display name.
+ * @param {string} newValue Display name.
  * @param {object} [options]
- * @param {boolean} [options.silent=false] Suppress prompts.
+ * @param {boolean} [options.silent=false] Suppress prompts and toasts.
  * @param {boolean?} [options.renameChats=null] Rename past chats; null prompts when not silent.
  * @param {string} [options.previousDisplayName=''] Old display name, used to match auto-generated chat file names.
  * @param {boolean} [options.renameChatFiles=false] Rename auto-generated chat files to the new name.
+ * @param {boolean} [options.deferSelection=false] Skip selecting/reloading the renamed character when the caller opens the chat itself.
  * @returns {Promise<string>} New avatar file name.
  */
-async function performCharacterRename(characterId, newValue, { silent = false, renameChats = null, previousDisplayName = '', renameChatFiles = false } = {}) {
+async function performCharacterRename(characterId, newValue, { silent = false, renameChats = null, previousDisplayName = '', renameChatFiles = false, deferSelection = false } = {}) {
     const oldAvatar = characters[characterId].avatar;
+    const previousChatPointer = String(characters[characterId]?.chat || '');
     const body = JSON.stringify({ avatar_url: oldAvatar, new_name: newValue });
     const response = await fetch('/api/characters/rename', {
         method: 'POST',
@@ -12263,12 +12344,27 @@ async function performCharacterRename(characterId, newValue, { silent = false, r
         saveSettingsDebounced();
     }
 
+    // Migrate per-character alert flags keyed by avatar filename so renaming
+    // or replacing with a new name does not re-trigger first-open alerts.
+    if (oldAvatar && newAvatar && oldAvatar !== newAvatar) {
+        for (const [oldKey, newKey] of [
+            [`AlertWI_${oldAvatar}`, `AlertWI_${newAvatar}`],
+            [`mediaWarningShown:${oldAvatar}`, `mediaWarningShown:${newAvatar}`],
+        ]) {
+            const existing = accountStorage.getItem(oldKey);
+            if (existing !== null) {
+                accountStorage.setItem(newKey, existing);
+                accountStorage.removeItem(oldKey);
+            }
+        }
+    }
+
     await eventSource.emit(event_types.CHARACTER_RENAMED, oldAvatar, newAvatar);
 
-    // Unload current character
+    // Unload current character and reload the characters list without firing
+    // an intermediate chat load before past chats and bindings settle.
     setCharacterId(undefined);
-    // Reload characters list
-    await getCharacters();
+    await getCharacters({ selectActiveCharacter: false });
 
     // Find newly renamed character
     const newChId = characters.findIndex(c => c.avatar == newAvatar);
@@ -12277,15 +12373,11 @@ async function performCharacterRename(characterId, newValue, { silent = false, r
         throw new Error('Newly renamed character was lost?');
     }
 
-    // Select the character after the renaming
-    await selectCharacterById(newChId, { skipSwitchGuard: true });
-
-    // Async delay to update UI
-    await delay(1);
-
-    if (this_chid === undefined) {
-        throw new Error('New character not selected');
+    if (previousChatPointer && !characters[newChId].chat) {
+        characters[newChId].chat = previousChatPointer;
     }
+
+    setCharacterId(newChId);
 
     // Also rename as a group member
     await renameGroupMember(oldAvatar, newAvatar, newValue.toString());
@@ -12301,10 +12393,26 @@ async function performCharacterRename(characterId, newValue, { silent = false, r
 
     if (renamePastChatsConfirm) {
         await renamePastChats(oldAvatar, newAvatar, newValue, previousDisplayName, { renameChatFiles });
-        await reloadCurrentChat();
-        toastr.success(t`Character renamed and past chats updated!`, t`Rename Character`);
-    } else {
-        toastr.success(t`Character renamed!`, t`Rename Character`);
+    }
+
+    if (!deferSelection) {
+        // Clear this_chid briefly so selectCharacterById loads the renamed
+        // character's chat cleanly once.
+        setCharacterId(undefined);
+        await selectCharacterById(newChId, { skipSwitchGuard: true });
+        await delay(1);
+
+        if (this_chid === undefined) {
+            throw new Error('New character not selected');
+        }
+    }
+
+    if (!silent) {
+        if (renamePastChatsConfirm) {
+            toastr.success(t`Character renamed and past chats updated!`, t`Rename Character`);
+        } else {
+            toastr.success(t`Character renamed!`, t`Rename Character`);
+        }
     }
 
     return newAvatar;
@@ -12333,6 +12441,7 @@ async function renameReplacedCharacter(oldAvatar, newValue, previousDisplayName)
             renameChats: true,
             previousDisplayName,
             renameChatFiles: true,
+            deferSelection: true,
         });
     } catch (error) {
         console.error('Renaming replaced character error:', error);
@@ -12342,117 +12451,52 @@ async function renameReplacedCharacter(oldAvatar, newValue, previousDisplayName)
 }
 
 async function renamePastChats(oldAvatar, newAvatar, newName, previousDisplayName = '', { renameChatFiles = false } = {}) {
-    const pastChats = await getPastCharacterChats();
-    const oldPrefix = renameChatFiles && previousDisplayName ? `${previousDisplayName} - ` : '';
+    const activeChatBefore = String(characters[this_chid]?.chat || '').replace(/\.jsonl$/i, '');
+    const response = await fetch('/api/chats/rename-character', {
+        method: 'POST',
+        headers: getRequestHeaders(),
+        body: JSON.stringify({
+            avatar_url: newAvatar,
+            new_name: newName,
+            previous_display_name: previousDisplayName,
+            rename_chat_files: Boolean(renameChatFiles),
+            active_chat: activeChatBefore,
+        }),
+        cache: 'no-cache',
+    });
 
-    for (const { file_name } of pastChats) {
-        try {
-            const fileNameWithoutExtension = file_name.replace(/\.jsonl$/i, '');
-            const getChatResponse = await fetch('/api/chats/get', {
-                method: 'POST',
-                headers: getRequestHeaders(),
-                body: JSON.stringify({
-                    ch_name: newName,
-                    file_name: fileNameWithoutExtension,
-                    avatar_url: newAvatar,
-                }),
-                cache: 'no-cache',
-            });
+    if (!response.ok) {
+        throw new Error('Could not update past chats for renamed character');
+    }
 
-            if (!getChatResponse.ok) {
-                continue;
-            }
-
-            const currentChat = await getChatResponse.json();
-            if (!Array.isArray(currentChat) || currentChat.length === 0) {
-                continue;
-            }
-
-            const previousMessages = currentChat.slice(1).map(message => cloneAsJsonWire(message));
-            for (let lineIndex = 1; lineIndex < currentChat.length; lineIndex++) {
-                const message = currentChat[lineIndex];
-                if (message?.is_user || message?.is_system || message?.extra?.type == system_message_types.NARRATOR) {
-                    continue;
-                }
-                if (message?.name === undefined) {
-                    continue;
-                }
-
-                const nextMessage = { ...message, name: newName };
-                currentChat[lineIndex] = nextMessage;
-            }
-
-            const operations = await buildChatMessagePatchOperations(previousMessages, currentChat.slice(1));
-
-            if (operations.length > 0) {
-                await eventSource.emit(event_types.CHARACTER_RENAMED_IN_PAST_CHAT, currentChat, oldAvatar, newAvatar);
-
-                const patchResponse = await fetch('/api/chats/patch', {
-                    method: 'POST',
-                    headers: getRequestHeaders(),
-                    body: JSON.stringify({
-                        ch_name: newName,
-                        file_name: fileNameWithoutExtension,
-                        avatar_url: newAvatar,
-                        operations,
-                        chat_metadata: currentChat?.[0]?.chat_metadata || {},
-                        integrity: currentChat?.[0]?.chat_metadata?.integrity,
-                    }),
-                    cache: 'no-cache',
-                });
-
-                if (!patchResponse.ok) {
-                    throw new Error('Could not patch chat');
-                }
-            }
-
-            // Auto-generated chat files carry the character name as their
-            // prefix. Rename only those; user-named chat files stay put.
-            if (!oldPrefix || !fileNameWithoutExtension.startsWith(oldPrefix)) {
-                continue;
-            }
-
-            const renamedBase = `${newName} - ${fileNameWithoutExtension.slice(oldPrefix.length)}`;
-            if (renamedBase === fileNameWithoutExtension) {
-                continue;
-            }
-
-            const renameResponse = await fetch('/api/chats/rename', {
-                method: 'POST',
-                headers: getRequestHeaders(),
-                body: JSON.stringify({
-                    avatar_url: newAvatar,
-                    original_file: `${fileNameWithoutExtension}.jsonl`,
-                    renamed_file: `${renamedBase}.jsonl`,
-                }),
-                cache: 'no-cache',
-            });
-
-            if (!renameResponse.ok) {
-                throw new Error('Could not rename chat file');
-            }
-
-            const renameData = await renameResponse.json();
-            const finalBase = renameData?.sanitizedFileName
-                ? String(renameData.sanitizedFileName).replace(/\.jsonl$/i, '')
-                : renamedBase;
-
-            if (String(characters[this_chid]?.chat || '').replace(/\.jsonl$/i, '') === fileNameWithoutExtension) {
-                characters[this_chid].chat = finalBase;
-                $('#selected_chat_pole').val(finalBase);
-                await updateRemoteChatName(this_chid, finalBase);
-            }
-
-            await eventSource.emit(event_types.CHAT_RENAMED, {
-                avatarId: newAvatar,
-                groupId: null,
-                oldFileName: `${fileNameWithoutExtension}.jsonl`,
-                newFileName: `${finalBase}.jsonl`,
-            });
-        } catch (error) {
-            toastr.error(t`Past chat could not be updated: ${file_name}`);
-            console.error(error);
+    const payload = await response.json();
+    const failedFiles = Array.isArray(payload?.failedFiles) ? payload.failedFiles : [];
+    for (const failed of failedFiles) {
+        const fileName = String(failed?.file_name || '');
+        if (fileName) {
+            toastr.error(t`Past chat could not be updated: ${fileName}`);
         }
+    }
+
+    const renamedFiles = Array.isArray(payload?.renamedFiles) ? payload.renamedFiles : [];
+    for (const entry of renamedFiles) {
+        const oldBase = String(entry?.oldBase || '').replace(/\.jsonl$/i, '');
+        const newBase = String(entry?.newBase || '').replace(/\.jsonl$/i, '');
+        if (!oldBase || !newBase) {
+            continue;
+        }
+
+        if (String(characters[this_chid]?.chat || '').replace(/\.jsonl$/i, '') === oldBase) {
+            characters[this_chid].chat = newBase;
+            $('#selected_chat_pole').val(newBase);
+        }
+
+        await eventSource.emit(event_types.CHAT_RENAMED, {
+            avatarId: newAvatar,
+            groupId: null,
+            oldFileName: `${oldBase}.jsonl`,
+            newFileName: `${newBase}.jsonl`,
+        });
     }
 }
 
@@ -12635,7 +12679,6 @@ function normalizeJsonObject(value) {
 
 let objectPatchWorker = null;
 let objectPatchWorkerSequence = 0;
-let objectPatchWorkerSettingsSeeded = false;
 const objectPatchWorkerPending = new Map();
 
 export function buildObjectPatchOperations(previousState, nextState, options = {}) {
@@ -12660,7 +12703,7 @@ function cleanupObjectPatchWorker(error = null) {
         objectPatchWorker.terminate();
         objectPatchWorker = null;
     }
-    objectPatchWorkerSettingsSeeded = false;
+    settingsSnapshotStore.markWorkerReset();
 
     if (objectPatchWorkerPending.size === 0) {
         return;
@@ -12808,9 +12851,7 @@ async function diffSerializedSettingsWithWorker(previousSnapshot, nextSerialized
                 nextSerialized,
                 maxOperations,
                 attachTests: true,
-                ...(objectPatchWorkerSettingsSeeded
-                    ? {}
-                    : { previousSerialized: JSON.stringify(previousSnapshot) }),
+                ...settingsSnapshotStore.getWorkerSeedPayload(previousSnapshot),
             });
         } catch (error) {
             clearTimeout(timeoutId);
@@ -12819,7 +12860,7 @@ async function diffSerializedSettingsWithWorker(previousSnapshot, nextSerialized
         }
     });
 
-    objectPatchWorkerSettingsSeeded = true;
+    settingsSnapshotStore.markWorkerSeeded();
     return {
         operations,
         commit() {
@@ -12984,7 +13025,27 @@ function attachChatMessagePatchTests(previousMessages, operations) {
         return sourceOperations;
     }
 
-    let workingMessages = cloneAsJsonWire(previousMessages);
+    // Shallow-copy the message array and lazily clone only touched message
+    // entries before mutating in place (WeakSet tracks cloned object identities
+    // so array shifts from add/remove never confuse ownership). Passing
+    // mutateDocument=true on single-op applyJsonPatch avoids O(messages * ops)
+    // full-chat deep cloning on large chats.
+    let workingMessages = previousMessages.slice();
+    const clonedMessages = new WeakSet();
+    const ensureMessageCloned = (idx) => {
+        if (!Number.isInteger(idx) || idx < 0 || idx >= workingMessages.length) {
+            return;
+        }
+        const entry = workingMessages[idx];
+        if (entry && typeof entry === 'object' && !clonedMessages.has(entry)) {
+            const cloned = cloneAsJsonWire(entry);
+            workingMessages[idx] = cloned;
+            if (cloned && typeof cloned === 'object') {
+                clonedMessages.add(cloned);
+            }
+        }
+    };
+
     let lastTestedIndex = null;
     /** @type {object[]} */
     const guardedOperations = [];
@@ -13008,6 +13069,7 @@ function attachChatMessagePatchTests(previousMessages, operations) {
             && index !== lastTestedIndex;
 
         if (shouldAddTest) {
+            ensureMessageCloned(index);
             guardedOperations.push({
                 op: 'test',
                 path: `/${index}`,
@@ -13023,8 +13085,15 @@ function attachChatMessagePatchTests(previousMessages, operations) {
 
         guardedOperations.push(operation);
 
+        if (Number.isInteger(index)) {
+            ensureMessageCloned(index);
+        } else if (opName !== 'add' || operation.path !== '/-') {
+            for (let i = 0; i < workingMessages.length; i++) {
+                ensureMessageCloned(i);
+            }
+        }
+
         try {
-            // The working array already belongs to this simulation.
             const patchResult = applyJsonPatch(workingMessages, [operation], true, true);
             if (Array.isArray(patchResult?.newDocument)) {
                 workingMessages = patchResult.newDocument;
@@ -13041,17 +13110,15 @@ function attachChatMessagePatchTests(previousMessages, operations) {
     return guardedOperations;
 }
 
-export async function buildChatMessagePatchOperations(previousMessages, nextMessages) {
+export async function buildChatMessagePatchOperations(previousMessages, nextMessages, { nextIsWireForm = false } = {}) {
     const previous = Array.isArray(previousMessages) ? previousMessages : [];
     // Wire-form the next side so compare matches what server would see, not
     // the structured shape that mutated chat[] still carries (sparse slots,
-    // undefined fields). previous is already wire-form because
-    // rememberChatMessageSnapshot writes it that way.
-    const next = Array.isArray(nextMessages) ? cloneAsJsonWire(nextMessages) : [];
-    return await buildWireChatMessagePatchOperations(previous, next);
-}
-
-async function buildWireChatMessagePatchOperations(previous, next) {
+    // undefined fields). Callers that already froze a wire-form snapshot via
+    // cloneAsJsonWire can opt out of a second full-chat clone.
+    const next = Array.isArray(nextMessages)
+        ? (nextIsWireForm ? nextMessages : cloneAsJsonWire(nextMessages))
+        : [];
     let operations;
     try {
         operations = await buildObjectPatchOperationsWithWorker(previous, next, {
@@ -13104,13 +13171,13 @@ export function getChatMetadataSnapshot(target = null) {
     return chatIntegrityStore.getMetadataSnapshot(resolveChatStateTarget(target));
 }
 
-function rememberChatMessageSnapshot(target = resolveChatStateTarget(), messages = chat, options) {
+function rememberChatMessageSnapshot(target = resolveChatStateTarget(), messages = chat, options = undefined) {
     chatIntegrityStore.rememberMessageSnapshot(target, messages, options);
 }
 
-export function seedChatMessageSnapshot(target = null, messages = chat) {
+export function seedChatMessageSnapshot(target = null, messages = chat, options = undefined) {
     const resolvedTarget = resolveChatStateTarget(target);
-    rememberChatMessageSnapshot(resolvedTarget, messages);
+    rememberChatMessageSnapshot(resolvedTarget, messages, options);
 }
 
 export function getChatMessageSnapshot(target = null) {
@@ -14379,7 +14446,7 @@ async function appendChatMessagesInternal(messages, retryCount = 0, context = nu
         if (Array.isArray(previousMessages) && target) {
             // The queue owns the wire-normalized additions, and the existing
             // server snapshot is private. Copy only the array of messages.
-            rememberChatMessageSnapshot(target, [...previousMessages, ...messages], { owned: true });
+            rememberChatMessageSnapshot(target, [...previousMessages, ...messages], { takeOwnership: true });
         }
 
         if (target?.is_group) {
@@ -14602,12 +14669,12 @@ async function patchChatMessagesInternal(operations, retryCount = 0, context = n
         // and smuggled those changes into snapshot without ever sending
         // them to BE → permanent drift.
         if (prepared && target) {
-            rememberChatMessageSnapshot(target, prepared.snapshot, { owned: true });
+            rememberChatMessageSnapshot(target, prepared.snapshot, { takeOwnership: true });
         } else if (Array.isArray(previousMessages) && target) {
             try {
                 const patchResult = applyJsonPatch(previousMessages, normalizedOperations, false, false);
                 if (Array.isArray(patchResult?.newDocument)) {
-                    rememberChatMessageSnapshot(target, patchResult.newDocument, { owned: true });
+                    rememberChatMessageSnapshot(target, patchResult.newDocument, { takeOwnership: true });
                 }
             } catch (error) {
                 // Simulation failed (e.g. caller-supplied op targets a path that
@@ -15172,14 +15239,14 @@ async function saveChatInternal({ chatName, withMetadata, mesId, force = false, 
         const previousMessages = chatIntegrityStore.getRawMessageSnapshot(writeTarget);
 
         if (!effectiveForce && Array.isArray(previousMessages)) {
-            const operations = await buildWireChatMessagePatchOperations(previousMessages, trimmedChat);
+            const operations = await buildChatMessagePatchOperations(previousMessages, trimmedChat, { nextIsWireForm: true });
 
             if (operations.length > 0) {
                 refreshSnapshotIntegrityFromActiveLive(writeTarget, metadata);
                 // Commit the snapshot to the projected post-patch state BEFORE the fetch so the
                 // snapshot reflects what BE will hold once it applies our ops, not whatever chat[]
                 // has been mutated into by plugins while we await.
-                rememberChatMessageSnapshot(writeTarget, trimmedChat, { owned: true });
+                rememberChatMessageSnapshot(writeTarget, trimmedChat, { takeOwnership: true });
                 const patchResult = await fetch('/api/chats/patch', {
                     method: 'POST',
                     cache: 'no-cache',
@@ -15240,7 +15307,7 @@ async function saveChatInternal({ chatName, withMetadata, mesId, force = false, 
             } else {
                 const metadataSaved = await saveChatMetadataInternal(withMetadata, _retryAttempt, { ...(saveContext ?? {}), metadataSnapshot: cloneAsJsonWire(metadata) ?? metadata, messagesSnapshot: trimmedChat });
                 if (metadataSaved) {
-                    rememberChatMessageSnapshot(writeTarget, trimmedChat, { owned: true });
+                    rememberChatMessageSnapshot(writeTarget, trimmedChat, { takeOwnership: true });
                     return;
                 }
             }
@@ -15249,8 +15316,8 @@ async function saveChatInternal({ chatName, withMetadata, mesId, force = false, 
         refreshSnapshotIntegrityFromActiveLive(writeTarget, metadata);
         // Same pre-await commit as the patch path: snapshot must represent what we are sending,
         // not whatever chat[] looks like after plugins mutate it during the round-trip.
-        rememberChatMessageSnapshot(writeTarget, trimmedChat, { owned: true });
-        const result = await fetch('/api/chats/save', {
+        rememberChatMessageSnapshot(writeTarget, trimmedChat, { takeOwnership: true });
+        const saveChatRequest = await compressRequest({
             method: 'POST',
             cache: 'no-cache',
             headers: getRequestHeaders(),
@@ -15262,6 +15329,7 @@ async function saveChatInternal({ chatName, withMetadata, mesId, force = false, 
                 force: effectiveForce,
             }),
         });
+        const result = await fetch('/api/chats/save', saveChatRequest);
 
         if (result.ok) {
             const payload = await result.json().catch(() => null);
@@ -15563,6 +15631,7 @@ export async function getChat() {
         return;
     }
     const expectedAvatar = String(initialCharacter.avatar || '');
+    const initialChat = String(initialCharacter.chat || '');
     let expectedChat = null;
     const loadGuard = chatTransitionCoordinator.beginSoloChatLoad(() => {
         if (selected_group || String(this_chid) !== String(expectedChid)) {
@@ -15579,36 +15648,45 @@ export async function getChat() {
     });
 
     try {
-        await unshallowCharacter(expectedChid);
-        if (!loadGuard.isCurrent()) {
-            return;
-        }
+        const loadResult = await loadSoloCharacterAndChat({
+            initialChat,
+            unshallowCharacter: () => unshallowCharacter(expectedChid),
+            resolveChatName: () => String(characters[expectedChid].chat || ''),
+            onExpectedChatResolved: (chatName) => {
+                expectedChat = chatName;
+            },
+            fetchChatData: async (chatName) => {
+                const targetCharacter = characters[expectedChid];
+                const response = await fetch('/api/chats/get', {
+                    method: 'POST',
+                    headers: getRequestHeaders(),
+                    cache: 'no-cache',
+                    body: JSON.stringify({
+                        ch_name: getCharacterName(targetCharacter),
+                        file_name: chatName,
+                        avatar_url: expectedAvatar,
+                    }),
+                });
+                if (!loadGuard.isCurrent()) {
+                    return null;
+                }
 
-        const activeCharacter = characters[expectedChid];
-        expectedChat = String(activeCharacter.chat || '');
+                if (!response.ok) {
+                    throw new Error('Chat could not be loaded');
+                }
 
-        const response = await fetch('/api/chats/get', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            cache: 'no-cache',
-            body: JSON.stringify({
-                ch_name: getCharacterName(activeCharacter),
-                file_name: expectedChat,
-                avatar_url: expectedAvatar,
-            }),
+                const payload = await response.json();
+                if (!loadGuard.isCurrent()) {
+                    return null;
+                }
+                return payload;
+            },
+            isCurrent: () => loadGuard.isCurrent(),
         });
-        if (!loadGuard.isCurrent()) {
+        if (loadResult.stale) {
             return;
         }
-
-        if (!response.ok) {
-            throw new Error('Chat could not be loaded');
-        }
-
-        const data = await response.json();
-        if (!loadGuard.isCurrent()) {
-            return;
-        }
+        const data = loadResult.data;
 
         // Corrupted chat file — do NOT overwrite server data
         if (data?.corrupted) {
@@ -15698,7 +15776,7 @@ async function getChatResult(isCurrent = () => true) {
     // The display lane resolves preset-scoped regex rules while printing, so
     // the card-bound preset has to be in effect before this render. The
     // CHAT_CHANGED handler that applies it runs after printMessages.
-    await maybeApplyCharacterBoundPreset();
+    await maybeApplyCharacterBoundPreset({ preserveSelectionForSameContext: true });
     if (!isCurrent()) return;
     await printMessages();
     if (!isCurrent()) return;
@@ -16398,6 +16476,7 @@ export async function getSettings(options = {}) {
     let onboardingTask = null;
     const useBootstrap = options?.bootstrap === true;
     const suppliedPayload = options?.payload;
+    const establishSnapshotBaseline = suppliedPayload == null || options?.snapshotBaseline === true;
     const publication = settingsReadPublication;
     const pendingSaveAtStart = settingsSaveCoordinator.getInFlightPromise();
     const isOverlapped = () => suppliedPayload == null && (publication !== settingsReadPublication || pendingSaveAtStart || settingsSaveCoordinator.getInFlightPromise());
@@ -16429,10 +16508,11 @@ export async function getSettings(options = {}) {
 
     if (data.result != 'file not find' && data.settings) {
         settings = JSON.parse(data.settings);
-        // Only a complete server load establishes a stored baseline. Bootstrap
-        // and caller-supplied payloads use a full save to establish authority.
-        // Capture before loaders and subscribers normalize or edit settings.
-        if (!useBootstrap && suppliedPayload == null) {
+        // `loadSettingsEnvelope({ bootstrap: true })` loads the complete
+        // `settings.json` document (only external presets/themes/quick-replies
+        // are deferred). Capture the server baseline before loaders and
+        // subscribers normalize or edit live settings.
+        if (establishSnapshotBaseline && !pendingSaveAtStart && !settingsSaveCoordinator.getInFlightPromise()) {
             rememberSettingsSnapshot(settings, { serialized: data.settings });
         }
         if (settings.username !== undefined && settings.username !== '') {
@@ -16596,36 +16676,12 @@ function primeCharactersSnapshot(snapshot) {
 let persistedSettingsSynced = false;
 
 function rememberSettingsSnapshot(nextSettings = null, { serialized = null, syncWorker = true, takeOwnership = false } = {}) {
-    if (!isPlainObject(nextSettings)) {
-        settingsSnapshotCache = null;
-        objectPatchWorkerSettingsSeeded = false;
-        if (syncWorker && objectPatchWorker) {
-            try {
-                objectPatchWorker.postMessage({ action: 'setSnapshot', snapshotKey: 'settings', state: null });
-            } catch {
-                objectPatchWorkerSettingsSeeded = false;
-            }
-        }
-        return;
-    }
-    settingsSnapshotCache = takeOwnership ? nextSettings : structuredClone(nextSettings);
-    if (!syncWorker) {
-        return;
-    }
-    if (objectPatchWorker) {
-        try {
-            objectPatchWorker.postMessage({
-                action: 'setSnapshot',
-                snapshotKey: 'settings',
-                serialized: typeof serialized === 'string' ? serialized : JSON.stringify(nextSettings),
-            });
-            objectPatchWorkerSettingsSeeded = true;
-        } catch {
-            objectPatchWorkerSettingsSeeded = false;
-        }
-    } else {
-        objectPatchWorkerSettingsSeeded = false;
-    }
+    settingsSnapshotStore.remember(nextSettings, {
+        serialized,
+        syncWorker,
+        takeOwnership,
+        worker: objectPatchWorker,
+    });
 }
 
 function getSettingsSnapshot() {
@@ -16634,10 +16690,7 @@ function getSettingsSnapshot() {
     // (only saveSettingsInternal) treat the result as read-only, so returning
     // the cached reference directly is safe and avoids one full deep clone of
     // the entire settings tree on every save.
-    if (isPlainObject(settingsSnapshotCache)) {
-        return settingsSnapshotCache;
-    }
-    return null;
+    return settingsSnapshotStore.get();
 }
 
 function normalizeSettingsSaveOptions(options = null) {
@@ -16727,6 +16780,7 @@ const settingsSaveCoordinator = createSettingsSaveCoordinator({
     applyCommittedSnapshotOperations,
     shouldUseSettingsPatch,
     getRequestHeaders,
+    compressRequest,
     incrementReadPublication: () => { settingsReadPublication += 1; },
     emitSettingsUpdated: (payload) => eventSource.emit(event_types.SETTINGS_UPDATED, payload),
     notifySaveError: () => {
@@ -16875,6 +16929,7 @@ function openMessageDelete(fromSlashCommand, deleteToolCalls = true) {
     if (fromSlashCommand || (!is_send_press) || (selected_group && !is_group_generating)) {
         $('#dialogue_del_mes').css('display', 'block');
         $('#send_form').css('display', 'none');
+        chatElement.addClass('delete_mode');
         $('.del_checkbox').each(function () {
             $(this).css('display', 'grid');
             $(this).parent().children('.for_checkbox').css('display', 'none');
@@ -19663,9 +19718,10 @@ export async function swipe_right(event = null, { source, repeated, message } = 
  * @param {Map<File, string>} [data] Extra data to pass to the import function
  * @param {object} [options] Additional import options
  * @param {string} [options.preserveChat] Chat pointer of the card being replaced, kept on the stored card
- * @returns {Promise<void>}
+ * @param {boolean} [options.replaceMode=false] Skip fresh-import UI/event side effects when invoked from Replace / Update
+ * @returns {Promise<string[]>} Imported character avatar filenames
  */
-export async function processDroppedFiles(files, data = new Map(), { preserveChat = '' } = {}) {
+export async function processDroppedFiles(files, data = new Map(), { preserveChat = '', replaceMode = false } = {}) {
     const allowedMimeTypes = [
         'application/json',
         'image/png',
@@ -19694,13 +19750,15 @@ export async function processDroppedFiles(files, data = new Map(), { preserveCha
         }
     }
 
-    if (avatarFileNames.length > 0) {
+    if (!replaceMode && avatarFileNames.length > 0) {
         await importCharactersTags(avatarFileNames);
         selectImportedChar(avatarFileNames[avatarFileNames.length - 1]);
         for (const avatarFileName of avatarFileNames) {
             await eventSource.emit(event_types.CHARACTER_IMPORTED, { avatar: avatarFileName });
         }
     }
+
+    return avatarFileNames;
 }
 
 /**
@@ -22133,6 +22191,14 @@ jQuery(async function () {
                 is_send_press = true;
                 Generate('impersonate', buildOrFillAdditionalArgs());
             }
+        } else if (id == 'option_impersonate_settings') {
+            hideMenu();
+            await openImpersonateSettingsPopup({
+                context: getContext(),
+                powerUser: power_user,
+                saveSettingsDebounced,
+            });
+            return;
         } else if (id == 'option_continue') {
             if (swipeState == SWIPE_STATE.EDITING) {
                 toastr.warning(t`Confirm the edit to start a generation.`, t`You cannot send a message during a swipe-edit.`);
@@ -22172,6 +22238,7 @@ jQuery(async function () {
     $('#dialogue_del_mes_cancel').on('click', function () {
         $('#dialogue_del_mes').css('display', 'none');
         $('#send_form').css('display', css_send_form_display);
+        chatElement.removeClass('delete_mode');
         $('.del_checkbox').each(function () {
             $(this).css('display', 'none');
             $(this).parent().children('.for_checkbox').css('display', 'block');
@@ -22187,6 +22254,7 @@ jQuery(async function () {
     $('#dialogue_del_mes_ok').on('click', async function () {
         $('#dialogue_del_mes').css('display', 'none');
         $('#send_form').css('display', css_send_form_display);
+        chatElement.removeClass('delete_mode');
         $('.del_checkbox').each(function () {
             $(this).css('display', 'none');
             $(this).parent().children('.for_checkbox').css('display', 'block');
@@ -22216,6 +22284,7 @@ jQuery(async function () {
             await settleMessageDeleted(chat.length);
             await eventSource.emit(event_types.MESSAGE_DELETED, chat.length, {
                 kind: 'delete',
+                deletedFromIndex: chat.length,
                 deletedPlayableSeqFrom: deletedPlayableCount > 0 ? deletedPlayablePrefix + 1 : null,
                 deletedPlayableSeqTo: deletedPlayableCount > 0 ? deletedPlayablePrefix + deletedPlayableCount : null,
                 deletedAssistantSeqFrom: deletedAssistantCount > 0 ? deletedAssistantPrefix + 1 : null,
@@ -22693,6 +22762,7 @@ jQuery(async function () {
             '.text_pole',
             '#toast-container',
             '.select2-dropdown',
+            '.luker-gpselect-panel',
         ];
 
         for (const id of forbiddenTargets) {
@@ -22902,92 +22972,188 @@ jQuery(async function () {
             } break;
             case 'replace_update': {
                 let onlineUrl = getCharacterSource(this_chid);
-                const previousCharacter = (characters[this_chid] && typeof characters[this_chid] === 'object')
+                const cloneCharacterSnapshot = (character) => (character && typeof character === 'object')
                     ? (typeof structuredClone === 'function'
-                        ? structuredClone(characters[this_chid])
-                        : JSON.parse(JSON.stringify(characters[this_chid])))
+                        ? structuredClone(character)
+                        : JSON.parse(JSON.stringify(character)))
                     : null;
-                const previousAvatar = String(previousCharacter?.avatar || characters[this_chid]?.avatar || '').trim();
-                const previousBookName = String(previousCharacter?.data?.extensions?.world || '').trim();
-                let previousLorebookSnapshot = null;
-                if (previousBookName) {
-                    try {
-                        const response = await fetch('/api/worldinfo/get', {
-                            method: 'POST',
-                            headers: getRequestHeaders(),
-                            body: JSON.stringify({ name: previousBookName }),
-                            cache: 'no-cache',
-                        });
-                        if (response.ok) {
-                            const payload = await response.json();
-                            const entries = payload && typeof payload === 'object' && payload.entries && typeof payload.entries === 'object'
-                                ? payload.entries
-                                : {};
-                            previousLorebookSnapshot = {
-                                avatar: previousAvatar,
-                                characterName: String(getCharacterName(previousCharacter) || ''),
-                                bookName: previousBookName,
-                                entries,
-                                capturedAt: Date.now(),
-                            };
+
+                async function captureReplaceContext(character) {
+                    const snapshot = cloneCharacterSnapshot(character);
+                    const avatar = String(snapshot?.avatar || character?.avatar || '').trim();
+                    const bookName = String(snapshot?.data?.extensions?.world || '').trim();
+                    let lorebookSnapshot = null;
+                    if (bookName) {
+                        try {
+                            const response = await fetch('/api/worldinfo/get', {
+                                method: 'POST',
+                                headers: getRequestHeaders(),
+                                body: JSON.stringify({ name: bookName }),
+                                cache: 'no-cache',
+                            });
+                            if (response.ok) {
+                                const payload = await response.json();
+                                const entries = payload && typeof payload === 'object' && payload.entries && typeof payload.entries === 'object'
+                                    ? payload.entries
+                                    : {};
+                                lorebookSnapshot = {
+                                    avatar,
+                                    characterName: String(getCharacterName(snapshot) || ''),
+                                    bookName,
+                                    entries,
+                                    capturedAt: Date.now(),
+                                };
+                            }
+                        } catch (error) {
+                            console.warn('Failed to capture previous lorebook snapshot before replace', error);
                         }
-                    } catch (error) {
-                        console.warn('Failed to capture previous lorebook snapshot before replace', error);
                     }
+                    return {
+                        previousCharacter: snapshot,
+                        previousAvatar: avatar,
+                        previousDisplayName: getCharacterName(snapshot),
+                        previousBookName: bookName,
+                        previousLorebookSnapshot: lorebookSnapshot,
+                        currentChatFile: String(character?.chat || ''),
+                    };
                 }
 
-                async function emitCharacterReplacedEvent(replacedAvatar = previousAvatar) {
-                    try {
-                        const finalAvatar = String(replacedAvatar || previousAvatar || '').trim();
-                        const replacedIndex = finalAvatar
+                const initialReplaceContext = await captureReplaceContext(characters[this_chid]);
+
+                async function finishCharacterReplacement(importedAvatar, replaceContext) {
+                    const targetAvatar = String(importedAvatar || '').trim();
+                    if (!targetAvatar) {
+                        return;
+                    }
+                    const {
+                        previousCharacter,
+                        previousDisplayName,
+                        previousLorebookSnapshot,
+                        currentChatFile,
+                    } = replaceContext;
+
+                    // Suppress ST's legacy embedded-world alert upfront before
+                    // any character refresh or selection runs; core's post-replace
+                    // world book action registry owns this decision for replacements.
+                    accountStorage.setItem(`AlertWI_${targetAvatar}`, 'true');
+
+                    // Refresh the replaced card without invoking selectCharacterById
+                    // or jumping the right drawer to the character list.
+                    const refreshed = await getOneCharacter(targetAvatar, { preserveChat: true });
+                    if (!refreshed) {
+                        await getCharacters({ selectActiveCharacter: false });
+                    }
+
+                    const importedIndex = characters.findIndex(character => String(character?.avatar || '') === targetAvatar);
+                    if (importedIndex >= 0) {
+                        setCharacterId(importedIndex);
+                        if (currentChatFile && !characters[importedIndex].chat) {
+                            characters[importedIndex].chat = currentChatFile;
+                        }
+                    }
+
+                    // The import keeps the old avatar filename so chats survive.
+                    // When the incoming card carries a different display name,
+                    // move the whole identity to that name before binding
+                    // reconciliation and the single chat reload run.
+                    let finalAvatar = targetAvatar;
+                    const importedCharacter = characters[this_chid]
+                        || characters.find(character => String(character?.avatar || '') === targetAvatar);
+                    if (importedCharacter) {
+                        const incomingDisplayName = getCharacterName(importedCharacter);
+                        if (incomingDisplayName && incomingDisplayName !== previousDisplayName) {
+                            const renamedAvatar = await renameReplacedCharacter(targetAvatar, incomingDisplayName, previousDisplayName);
+                            finalAvatar = renamedAvatar || importedCharacter.avatar;
+                        } else if (refreshed) {
+                            await printCharacters(false);
+                        }
+                    }
+
+                    accountStorage.setItem(`AlertWI_${finalAvatar}`, 'true');
+
+                    let replacedIndex = finalAvatar
+                        ? characters.findIndex(item => String(item?.avatar || '').trim() === finalAvatar)
+                        : this_chid;
+                    if (replacedIndex >= 0) {
+                        setCharacterId(replacedIndex);
+                    }
+
+                    // Fetch complete card fields before binding preservation so
+                    // shallow entries under lazyLoadCharacters carry full
+                    // extensions & character_book, while surviving a dropped
+                    // /api/characters/get response.
+                    let replacedCharacter = null;
+                    if (finalAvatar) {
+                        try {
+                            const response = await fetch('/api/characters/get', {
+                                method: 'POST',
+                                headers: getRequestHeaders(),
+                                body: JSON.stringify({ avatar_url: finalAvatar }),
+                                cache: 'no-cache',
+                            });
+                            if (response.ok) {
+                                replacedCharacter = await response.json();
+                                replacedCharacter.name = DOMPurify.sanitize(getCharacterName(replacedCharacter));
+                                if (replacedIndex >= 0 && characters[replacedIndex]) {
+                                    const liveChat = String(characters[replacedIndex]?.chat || currentChatFile || '');
+                                    replacedCharacter.chat = liveChat || String(replacedCharacter.chat ?? '');
+                                    characters[replacedIndex] = replacedCharacter;
+                                }
+                            }
+                        } catch (error) {
+                            console.warn(`Failed to refresh character ${finalAvatar} for the replaced event; falling back to current data`, error);
+                        }
+                    }
+                    if (!replacedCharacter) {
+                        if (finalAvatar) {
+                            await getOneCharacter(finalAvatar, { preserveChat: true });
+                        }
+                        replacedIndex = finalAvatar
                             ? characters.findIndex(item => String(item?.avatar || '').trim() === finalAvatar)
                             : this_chid;
-                        let replacedCharacter = null;
-                        if (finalAvatar) {
-                            try {
-                                const response = await fetch('/api/characters/get', {
-                                    method: 'POST',
-                                    headers: getRequestHeaders(),
-                                    body: JSON.stringify({ avatar_url: finalAvatar }),
-                                    cache: 'no-cache',
-                                });
-                                if (response.ok) {
-                                    replacedCharacter = await response.json();
-                                }
-                            } catch (error) {
-                                // A dropped connection or unreadable body must not
-                                // skip the post-replace event: the !replacedCharacter
-                                // fallback below emits with the in-memory character.
-                                console.warn(`Failed to refresh character ${finalAvatar} for the replaced event; falling back to current data`, error);
-                            }
-                        }
-                        if (!replacedCharacter) {
-                            if (finalAvatar) {
-                                await getOneCharacter(finalAvatar, { preserveChat: true });
-                            }
-                            replacedCharacter = replacedIndex >= 0
-                                ? characters[replacedIndex]
-                                : characters[this_chid];
-                        }
-                        if (!replacedCharacter) {
-                            return;
-                        }
-                        const replacedIndexFinal = replacedIndex >= 0 ? replacedIndex : this_chid;
+                        replacedCharacter = replacedIndex >= 0
+                            ? characters[replacedIndex]
+                            : characters[this_chid];
+                    }
+
+                    const replacedIndexFinal = replacedIndex >= 0 ? replacedIndex : this_chid;
+                    const reconciledCharacter = (replacedIndexFinal >= 0 ? characters[replacedIndexFinal] : null) || replacedCharacter;
+
+                    if (power_user.tag_import_setting !== tag_import_setting.NONE && reconciledCharacter) {
+                        await importTags(reconciledCharacter);
+                    }
+
+                    if (reconciledCharacter && replacedIndexFinal >= 0) {
                         await handlePostReplaceBindings({
                             characterId: replacedIndexFinal,
                             previousCharacter,
-                            newCharacter: characters[replacedIndexFinal] || replacedCharacter,
+                            newCharacter: reconciledCharacter,
                         });
+                    }
+
+                    const chatFile = String(characters[this_chid]?.chat || currentChatFile || '');
+                    await openCharacterChat(chatFile, { skipSwitchGuard: true });
+
+                    if (!reconciledCharacter) {
+                        return;
+                    }
+
+                    try {
+                        const finalIndex = finalAvatar
+                            ? characters.findIndex(item => String(item?.avatar || '').trim() === finalAvatar)
+                            : replacedIndexFinal;
+                        const targetIndex = finalIndex >= 0 ? finalIndex : replacedIndexFinal;
+                        const liveCharacter = (targetIndex >= 0 ? characters[targetIndex] : null) || reconciledCharacter;
                         await handlePostReplaceWorldBook({
-                            characterId: replacedIndexFinal,
+                            characterId: targetIndex,
                             previousCharacter,
-                            newCharacter: characters[replacedIndexFinal] || replacedCharacter,
+                            newCharacter: liveCharacter,
                             previousLorebookSnapshot,
                         });
                         await eventSource.emit(event_types.CHARACTER_REPLACED, {
                             detail: {
-                                id: replacedIndexFinal,
-                                character: characters[replacedIndexFinal] || replacedCharacter,
+                                id: targetIndex,
+                                character: (targetIndex >= 0 ? characters[targetIndex] : null) || liveCharacter,
                                 previousCharacter,
                                 previousLorebookSnapshot,
                                 source: 'replace_update',
@@ -23017,32 +23183,6 @@ jQuery(async function () {
                         defaultResult: onlineUrl ? POPUP_RESULT_URL : POPUP_RESULT_FILE,
                     });
 
-                // Remember the chat currently selected, so we can reload it after the replacement
-                const currentChatFile = characters[this_chid].chat;
-                async function postReplace() {
-                    const chatFile = String(characters[this_chid]?.chat || currentChatFile || '');
-                    await openCharacterChat(chatFile, { skipSwitchGuard: true });
-                }
-
-                // The import keeps the old avatar filename so chats survive.
-                // When the incoming card carries a different display name,
-                // move the whole identity to that name before the
-                // post-replace binding/world-book handlers run.
-                async function renameReplacementIfNeeded() {
-                    const importedCharacter = characters[this_chid]
-                        || characters.find(character => String(character?.avatar || '') === previousAvatar);
-                    if (!importedCharacter) {
-                        return previousAvatar;
-                    }
-                    const previousDisplayName = getCharacterName(previousCharacter);
-                    const incomingDisplayName = getCharacterName(importedCharacter);
-                    if (!incomingDisplayName || incomingDisplayName === previousDisplayName) {
-                        return importedCharacter.avatar;
-                    }
-                    const renamedAvatar = await renameReplacedCharacter(previousAvatar, incomingDisplayName, previousDisplayName);
-                    return renamedAvatar || importedCharacter.avatar;
-                }
-
                 switch (result) {
                     case POPUP_RESULT_FILE: {
                         async function uploadReplacementCard(e) {
@@ -23055,12 +23195,17 @@ jQuery(async function () {
                             }
 
                             try {
+                                const liveCharacter = characters[this_chid];
+                                const replaceContext = (liveCharacter && String(liveCharacter.avatar || '').trim() === initialReplaceContext.previousAvatar)
+                                    ? initialReplaceContext
+                                    : await captureReplaceContext(liveCharacter);
                                 const data = new Map();
-                                data.set(file, characters[this_chid].avatar);
-                                await processDroppedFiles([file], data, { preserveChat: currentChatFile });
-                                const replacedAvatar = await renameReplacementIfNeeded();
-                                await postReplace();
-                                await emitCharacterReplacedEvent(replacedAvatar);
+                                data.set(file, replaceContext.previousAvatar);
+                                const importedAvatars = await processDroppedFiles([file], data, {
+                                    preserveChat: replaceContext.currentChatFile,
+                                    replaceMode: true,
+                                });
+                                await finishCharacterReplacement(importedAvatars?.[0] || '', replaceContext);
                             } catch (error) {
                                 console.error('Failed to replace the character card', error);
                                 toastr.error('Failed to replace the character card.', 'Something went wrong');
@@ -23078,10 +23223,12 @@ jQuery(async function () {
                             break;
                         }
                         onlineUrl = inputUrl;
-                        await importFromExternalUrl(onlineUrl, { preserveFileName: characters[this_chid].avatar, preserveChat: currentChatFile });
-                        const replacedAvatar = await renameReplacementIfNeeded();
-                        await postReplace();
-                        await emitCharacterReplacedEvent(replacedAvatar);
+                        const importedAvatar = await importFromExternalUrl(onlineUrl, {
+                            preserveFileName: initialReplaceContext.previousAvatar,
+                            preserveChat: initialReplaceContext.currentChatFile,
+                            replaceMode: true,
+                        });
+                        await finishCharacterReplacement(importedAvatar || '', initialReplaceContext);
                         break;
                     }
                 }

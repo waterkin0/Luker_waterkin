@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { describe, expect, test } from '@jest/globals';
+import { describe, expect, jest, test } from '@jest/globals';
 import {
     createChatIntegrityStore,
     decideChatConflictRecovery,
@@ -28,7 +28,7 @@ describe('chat integrity snapshot & conflict recovery primitives', () => {
         expect(previous[0].mes).toBe('saved');
 
         const next = [...previous, { mes: 'appended' }];
-        store.rememberMessageSnapshot(soloTarget, next, { owned: true });
+        store.rememberMessageSnapshot(soloTarget, next, { takeOwnership: true });
         expect(store.getRawMessageSnapshot(soloTarget)).toBe(next);
         expect(store.getRawMessageSnapshot(soloTarget)[0]).toBe(previous[0]);
         store.getMessageSnapshot(soloTarget)[0].mes = 'external edit';
@@ -321,5 +321,29 @@ describe('chat integrity snapshot & conflict recovery primitives', () => {
         expect(store.getRawMetadataSnapshot(groupTarget)).toEqual({ integrity: 'tok-group' });
         expect(store.getRawMessageSnapshot(soloTarget)).toBeNull();
         expect(store.getRawMetadataSnapshot(soloTarget)).toBeNull();
+    });
+
+    test('takeOwnership stores detached wire-form snapshots without invoking clone while default mode still clones defensively', () => {
+        const cloneSpy = jest.fn((value) => JSON.parse(JSON.stringify(value)));
+        const store = createChatIntegrityStore({
+            getActiveTarget: () => soloTarget,
+            getLiveChatMetadata: () => ({ integrity: 'tok-active' }),
+            clone: cloneSpy,
+        });
+
+        const ownedMessages = [{ name: 'Alice', is_user: false, mes: 'hello' }];
+        const ownedMeta = { integrity: 'tok-owned', note: 'v1' };
+        store.rememberMessageSnapshot(soloTarget, ownedMessages, { takeOwnership: true });
+        store.rememberMetadataSnapshot(soloTarget, ownedMeta, { takeOwnership: true });
+
+        expect(cloneSpy).not.toHaveBeenCalled();
+        expect(store.getRawMessageSnapshot(soloTarget)).toBe(ownedMessages);
+        expect(store.getRawMetadataSnapshot(soloTarget)).toBe(ownedMeta);
+
+        const liveMessages = [{ name: 'Bob', is_user: true, mes: 'mutated-later' }];
+        store.rememberMessageSnapshot(branchTarget, liveMessages);
+        expect(cloneSpy).toHaveBeenCalledTimes(1);
+        expect(store.getRawMessageSnapshot(branchTarget)).not.toBe(liveMessages);
+        expect(store.getRawMessageSnapshot(branchTarget)).toEqual(liveMessages);
     });
 });
